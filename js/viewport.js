@@ -34,11 +34,26 @@ export class DetectionViewport {
     if (this.imageEl) {
       this.imageEl.addEventListener('load', () => this.syncBboxLayerBounds());
     }
+    if (this.videoEl) {
+      this.videoEl.addEventListener('loadedmetadata', () => this.syncBboxLayerBounds());
+      this.videoEl.addEventListener('resize', () => this.syncBboxLayerBounds());
+    }
   }
 
   syncBboxLayerBounds() {
     if (!this.bboxLayerEl || !this.frameEl) return;
-    if (this.mode !== 'image' || !this.imageEl || !this.imageEl.naturalWidth || !this.imageEl.naturalHeight) {
+
+    let nw = 0;
+    let nh = 0;
+    if (this.mode === 'image' && this.imageEl) {
+      nw = this.imageEl.naturalWidth;
+      nh = this.imageEl.naturalHeight;
+    } else if (this.mode === 'webcam' && this.videoEl) {
+      nw = this.videoEl.videoWidth;
+      nh = this.videoEl.videoHeight;
+    }
+
+    if (!nw || !nh) {
       this.bboxLayerEl.style.left = '0px';
       this.bboxLayerEl.style.top = '0px';
       this.bboxLayerEl.style.width = '100%';
@@ -48,8 +63,6 @@ export class DetectionViewport {
 
     const fw = this.frameEl.clientWidth;
     const fh = this.frameEl.clientHeight;
-    const nw = this.imageEl.naturalWidth;
-    const nh = this.imageEl.naturalHeight;
     if (!fw || !fh) return;
 
     const scale = Math.min(fw / nw, fh / nh);
@@ -150,7 +163,7 @@ export class DetectionViewport {
     this.setDetections(detections);
   }
 
-  showWebcamStream(stream, detections) {
+  showWebcamStream(stream, detections = []) {
     this.mode = 'webcam';
     if (this.canvasEl) this.canvasEl.style.display = 'none';
     if (this.imageEl) this.imageEl.style.display = 'none';
@@ -160,6 +173,16 @@ export class DetectionViewport {
     }
     this.syncBboxLayerBounds();
     this.setDetections(detections);
+  }
+
+  clearWebcamStream() {
+    if (this.videoEl) {
+      this.videoEl.pause();
+      this.videoEl.srcObject = null;
+      this.videoEl.style.display = 'none';
+    }
+    this.setDetections([]);
+    this.syncBboxLayerBounds();
   }
 
   renderDetections() {

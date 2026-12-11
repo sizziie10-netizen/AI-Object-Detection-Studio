@@ -13,7 +13,7 @@ import {
 } from './mockData.js';
 import { DetectionViewport } from './viewport.js';
 import { initNavigation } from './navigation.js';
-import { checkBackendHealth, detectImageFile } from './apiService.js';
+import { checkBackendHealth, detectImageFile, detectWebcamFrame } from './apiService.js';
 
 class StudioApp {
   constructor() {
@@ -46,21 +46,48 @@ class StudioApp {
         device: 'cpu'
       },
       webcamStream: null,
-      liveMode: 'simulated' // 'simulated' | 'webcam'
+      liveMode: 'simulated', // 'simulated' | 'webcam'
+      webcamState: 'stopped', // 'stopped' | 'starting' | 'running' | 'paused'
+      webcamIntervalMs: 500,
+      webcamMetrics: {
+        cameraFps: 0,
+        processingFps: 0,
+        inferenceMs: null,
+        frameRes: '--',
+        fpsSeries: []
+      }
     };
 
     this.toastTimer = null;
     this.streamTimer = null;
+    this.webcamLoopTimer = null;
+    this.webcamAbortController = null;
+    this.isFrameInFlight = false;
+    this.webcamCompletedTimes = [];
+    this.camFrameTimes = [];
+    this.camFrameCallbackId = null;
+    this.camLastVideoTime = -1;
+    this.consecutiveWebcamErrors = 0;
+    this.captureCanvas = document.createElement('canvas');
+    this.captureCtx = this.captureCanvas.getContext('2d');
   }
 
   init() {
     this.initViewports();
     this.nav = initNavigation({
       onViewChange: (viewId) => {
+        const previousView = this.state.activeView;
         this.state.activeView = viewId;
+        if (previousView === 'live-camera' && viewId !== 'live-camera' && this.state.webcamState !== 'stopped') {
+          this.stopWebcamSession({ quiet: true });
+        }
         this.syncCurrentView();
       }
     });
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', () => this.stopWebcamSession({ quiet: true }));
+    }
 
     this.bindDashboardControls();
     this.bindImageDetectionControls();
@@ -297,10 +324,16 @@ class StudioApp {
     const simModeBtn = document.getElementById('live-mode-sim');
     const webcamModeBtn = document.getElementById('live-mode-webcam');
     const playBtn = document.getElementById('live-play-btn');
+    const camStartBtn = document.getElementById('live-cam-start-btn');
+    const camPauseBtn = document.getElementById('live-cam-pause-btn');
+    const camStopBtn = document.getElementById('live-cam-stop-btn');
+    const intervalSelect = document.getElementById('live-interval-select');
     const snapshotBtn = document.getElementById('live-snapshot-btn');
     const boxesBtn = document.getElementById('live-boxes-btn');
+    const labelsBtn = document.getElementById('live-labels-btn');
     const thresholdInput = document.getElementById('live-threshold');
     const liveSceneSelect = document.getElementById('live-scene-select');
+    const errCloseBtn = document.getElementById('live-error-close');
 
     if (simModeBtn) {
       simModeBtn.addEventListener('click', () => this.switchLiveMode('simulated'));
@@ -314,11 +347,32 @@ class StudioApp {
         this.updateStreamButtons();
       });
     }
+    if (camStartBtn) {
+      camStartBtn.addEventListener('click', () => this.startWebcamSession());
+    }
+    if (camPauseBtn) {
+      camPauseBtn.addEventListener('click', () => this.toggleWebcamPause());
+    }
+    if (camStopBtn) {
+      camStopBtn.addEventListener('click', () => this.stopWebcamSession());
+    }
+    if (intervalSelect) {
+      intervalSelect.addEventListener('change', (e) => {
+        const parsed = parseInt(e.target.value, 10);
+        if (!Number.isNaN(parsed)) {
+          this.state.webcamIntervalMs = parsed;
+          this.showToast(`Webcam inference interval set to ${parsed}ms`);
+        }
+      });
+    }
     if (snapshotBtn) {
       snapshotBtn.addEventListener('click', () => this.captureLiveSnapshot());
     }
     if (boxesBtn) {
       boxesBtn.addEventListener('click', () => this.setShowBoxes(!this.state.showBoxes));
+    }
+    if (labelsBtn) {
+      labelsBtn.addEventListener('click', () => this.setShowLabels(!this.state.showLabels));
     }
     if (thresholdInput) {
       thresholdInput.addEventListener('input', (e) => this.setThreshold(parseFloat(e.target.value)));
@@ -328,6 +382,9 @@ class StudioApp {
         this.state.liveSceneId = e.target.value;
         this.renderLiveScene();
       });
+    }
+    if (errCloseBtn) {
+      errCloseBtn.addEventListener('click', () => this.hideLiveError());
     }
   }
 
@@ -428,7 +485,7 @@ class StudioApp {
     this.imageViewport.setShowLabels(visible);
     this.liveViewport.setShowLabels(visible);
 
-    ['dash-labels-btn', 'img-labels-btn'].forEach((id) => {
+    ['dash-labels-btn', 'img-labels-btn', 'live-labels-btn'].forEach((id) => {
       const btn = document.getElementById(id);
       if (btn) {
         btn.classList.toggle('is-toggled', visible);
@@ -447,7 +504,9 @@ class StudioApp {
     const dashScan = document.getElementById('dash-scanline');
     const liveScan = document.getElementById('live-scanline');
     if (dashScan) dashScan.classList.toggle('is-paused', !running);
-    if (liveScan) liveScan.classList.toggle('is-paused', !running);
+    if (liveScan && this.state.liveMode === 'simulated') {
+      liveScan.classList.toggle('is-paused', !running);
+    }
 
     const statusText = document.getElementById('dash-pipeline-status');
     if (statusText) {
@@ -769,49 +828,252 @@ class StudioApp {
     }
   }
 
-  async switchLiveMode(mode) {
+  showLiveError(message) {
+    const banner = document.getElementById('live-error-banner');
+    const textEl = document.getElementById('live-error-text');
+    if (textEl) textEl.textContent = message;
+    if (banner) banner.classList.add('is-visible');
+  }
+
+  hideLiveError() {
+    const banner = document.getElementById('live-error-banner');
+    if (banner) banner.classList.remove('is-visible');
+  }
+
+  switchLiveMode(mode) {
+    this.hideLiveError();
     const simBtn = document.getElementById('live-mode-sim');
     const camBtn = document.getElementById('live-mode-webcam');
-    const noticeEl = document.getElementById('live-webcam-notice');
 
     if (mode === 'simulated') {
-      this.stopWebcamStream();
+      this.stopWebcamSession({ quiet: true });
       this.state.liveMode = 'simulated';
       if (simBtn) simBtn.classList.add('is-toggled');
       if (camBtn) camBtn.classList.remove('is-toggled');
-      if (noticeEl) noticeEl.style.display = 'none';
+      this.syncLiveModeUI();
       this.renderLiveScene();
       return;
     }
 
-    // Attempt real browser webcam preview
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      if (noticeEl) {
-        noticeEl.textContent = 'Browser webcam API unavailable here. Showing simulated CV feed (Demo Data).';
-        noticeEl.style.display = 'block';
+    this.state.liveMode = 'webcam';
+    if (simBtn) simBtn.classList.remove('is-toggled');
+    if (camBtn) camBtn.classList.add('is-toggled');
+    this.liveViewport.clearWebcamStream();
+    if (this.liveViewport.canvasEl) {
+      this.liveViewport.canvasEl.style.display = 'none';
+    }
+    this.syncLiveModeUI();
+    this.updateLiveInspector();
+  }
+
+  syncLiveModeUI() {
+    const isWebcam = this.state.liveMode === 'webcam';
+    const running = this.state.webcamState === 'running';
+    const paused = this.state.webcamState === 'paused';
+    const starting = this.state.webcamState === 'starting';
+    const active = running || paused;
+
+    const sceneSelect = document.getElementById('live-scene-select');
+    const simPlayBtn = document.getElementById('live-play-btn');
+    const camStartBtn = document.getElementById('live-cam-start-btn');
+    const camPauseBtn = document.getElementById('live-cam-pause-btn');
+    const camStopBtn = document.getElementById('live-cam-stop-btn');
+    const intervalWrap = document.getElementById('live-interval-wrap');
+    const idleOverlay = document.getElementById('live-idle-overlay');
+    const snapshotBtn = document.getElementById('live-snapshot-btn');
+    const liveScan = document.getElementById('live-scanline');
+
+    if (sceneSelect) sceneSelect.style.display = isWebcam ? 'none' : 'inline-flex';
+    if (simPlayBtn) simPlayBtn.style.display = isWebcam ? 'none' : 'inline-flex';
+    if (camStartBtn) {
+      camStartBtn.style.display = isWebcam ? 'inline-flex' : 'none';
+      camStartBtn.disabled = active || starting;
+      camStartBtn.textContent = starting ? 'Starting...' : 'Start';
+    }
+    if (camPauseBtn) {
+      camPauseBtn.style.display = isWebcam ? 'inline-flex' : 'none';
+      camPauseBtn.disabled = !active;
+      camPauseBtn.textContent = paused ? 'Resume' : 'Pause';
+    }
+    if (camStopBtn) {
+      camStopBtn.style.display = isWebcam ? 'inline-flex' : 'none';
+      camStopBtn.disabled = !active && !starting;
+    }
+    if (intervalWrap) intervalWrap.style.display = isWebcam ? 'flex' : 'none';
+    if (idleOverlay) idleOverlay.classList.toggle('is-active', isWebcam && !active && !starting);
+    if (snapshotBtn) snapshotBtn.disabled = isWebcam && !active;
+    if (liveScan) {
+      const scanActive = isWebcam ? running : this.state.isStreaming;
+      liveScan.classList.toggle('is-paused', !scanActive);
+    }
+
+    const badgeText = isWebcam ? 'LIVE INFERENCE' : 'DEMO DATA';
+    const badgeClass = isWebcam ? 'live-badge' : 'demo-badge';
+    ['live-stage-badge', 'live-telemetry-badge', 'live-detections-badge'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) {
+        el.textContent = badgeText;
+        el.className = badgeClass;
       }
+    });
+  }
+
+  async startWebcamSession() {
+    if (this.state.webcamState === 'running' || this.state.webcamState === 'starting') return;
+
+    this.hideLiveError();
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const msg = 'Browser camera API (getUserMedia) is unavailable in this context.';
+      this.showLiveError(msg);
+      this.showToast(msg);
       return;
     }
 
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-      this.state.webcamStream = stream;
-      this.state.liveMode = 'webcam';
-      if (simBtn) simBtn.classList.remove('is-toggled');
-      if (camBtn) camBtn.classList.add('is-toggled');
-      if (noticeEl) noticeEl.style.display = 'none';
+    this.state.webcamState = 'starting';
+    this.syncLiveModeUI();
 
-      this.liveViewport.showWebcamStream(stream, DEMO_UPLOAD_FALLBACK_DETECTIONS);
-      const hudSource = document.getElementById('live-hud-source');
-      if (hudSource) hudSource.textContent = 'LOCAL WEBCAM · PREVIEW (DEMO OVERLAY)';
-      this.updateLiveInspector();
-      this.showToast('Browser webcam preview started');
-    } catch {
-      if (noticeEl) {
-        noticeEl.textContent = 'Camera permission denied or no webcam detected. Continuing in Simulated Stream (Demo Data).';
-        noticeEl.style.display = 'block';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 640 },
+          height: { ideal: 480 }
+        },
+        audio: false
+      });
+
+      // Handle user navigating away or hitting Stop while getUserMedia prompt was open
+      if (this.state.liveMode !== 'webcam' || this.state.activeView !== 'live-camera' || this.state.webcamState !== 'starting') {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
       }
-      this.showToast('Webcam unavailable — staying on simulated stream');
+
+      this.state.webcamStream = stream;
+      this.state.webcamState = 'running';
+      this.consecutiveWebcamErrors = 0;
+      this.webcamCompletedTimes = [];
+      this.camFrameTimes = [];
+      this.state.webcamMetrics = {
+        cameraFps: 0,
+        processingFps: 0,
+        inferenceMs: null,
+        frameRes: 'Starting...',
+        fpsSeries: []
+      };
+
+      const videoTrack = stream.getVideoTracks()[0];
+      if (videoTrack) {
+        videoTrack.onended = () => {
+          if (this.state.webcamState !== 'stopped') {
+            this.stopWebcamSession({ quiet: true });
+            this.showLiveError('Webcam disconnected unexpectedly. Check camera connection and click Start.');
+          }
+        };
+      }
+
+      this.liveViewport.showWebcamStream(stream, []);
+      await this.waitForVideoReady();
+
+      const videoEl = this.liveViewport.videoEl;
+      if (videoEl && videoEl.videoWidth && videoEl.videoHeight) {
+        this.state.webcamMetrics.frameRes = `${videoEl.videoWidth}×${videoEl.videoHeight}`;
+      }
+
+      this.syncLiveModeUI();
+      this.startCameraFpsMonitor();
+      this.updateLiveInspector();
+      this.showToast('Webcam started — running YOLO26n CPU detection');
+      this.scheduleNextWebcamFrame(80);
+    } catch (err) {
+      this.state.webcamState = 'stopped';
+      this.stopWebcamStream();
+      this.syncLiveModeUI();
+
+      let msg = 'Unable to access webcam.';
+      if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+        msg = 'Camera permission was denied. Allow camera access in your browser settings and click Start.';
+      } else if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+        msg = 'No webcam device was detected on this computer.';
+      } else if (err?.name === 'NotReadableError' || err?.name === 'TrackStartError') {
+        msg = 'Webcam is currently in use by another application.';
+      }
+      this.showLiveError(msg);
+      this.showToast(msg);
+    }
+  }
+
+  waitForVideoReady() {
+    const videoEl = this.liveViewport.videoEl;
+    if (!videoEl) return Promise.resolve();
+    if (videoEl.readyState >= 2 && videoEl.videoWidth > 0) {
+      return videoEl.play().catch(() => {});
+    }
+    return new Promise((resolve) => {
+      const onReady = () => {
+        videoEl.removeEventListener('loadeddata', onReady);
+        videoEl.play().catch(() => {}).finally(resolve);
+      };
+      videoEl.addEventListener('loadeddata', onReady, { once: true });
+      setTimeout(resolve, 1500);
+    });
+  }
+
+  toggleWebcamPause() {
+    if (this.state.webcamState === 'running') {
+      this.state.webcamState = 'paused';
+      clearTimeout(this.webcamLoopTimer);
+      this.webcamLoopTimer = null;
+      if (this.webcamAbortController) {
+        this.webcamAbortController.abort();
+        this.webcamAbortController = null;
+      }
+      this.isFrameInFlight = false;
+      this.syncLiveModeUI();
+      this.updateLiveInspector();
+      this.showToast('Webcam inference paused');
+    } else if (this.state.webcamState === 'paused') {
+      this.hideLiveError();
+      this.state.webcamState = 'running';
+      this.consecutiveWebcamErrors = 0;
+      this.syncLiveModeUI();
+      this.updateLiveInspector();
+      this.showToast('Webcam inference resumed');
+      this.scheduleNextWebcamFrame(50);
+    }
+  }
+
+  stopWebcamSession({ quiet = false } = {}) {
+    clearTimeout(this.webcamLoopTimer);
+    this.webcamLoopTimer = null;
+
+    if (this.webcamAbortController) {
+      this.webcamAbortController.abort();
+      this.webcamAbortController = null;
+    }
+    this.isFrameInFlight = false;
+    this.stopCameraFpsMonitor();
+    this.stopWebcamStream();
+
+    const wasActive = this.state.webcamState !== 'stopped';
+    this.state.webcamState = 'stopped';
+    this.webcamCompletedTimes = [];
+    this.state.webcamMetrics = {
+      cameraFps: 0,
+      processingFps: 0,
+      inferenceMs: null,
+      frameRes: '--',
+      fpsSeries: []
+    };
+
+    if (this.state.liveMode === 'webcam') {
+      this.liveViewport.clearWebcamStream();
+      this.syncLiveModeUI();
+      this.updateLiveInspector();
+    } else {
+      this.syncLiveModeUI();
+    }
+
+    if (wasActive && !quiet) {
+      this.showToast('Webcam stopped and camera released');
     }
   }
 
@@ -822,8 +1084,196 @@ class StudioApp {
     }
   }
 
+  startCameraFpsMonitor() {
+    this.stopCameraFpsMonitor();
+    const videoEl = this.liveViewport.videoEl;
+    if (!videoEl) return;
+
+    const recordFrameTime = (now) => {
+      this.camFrameTimes.push(now);
+      const cutoff = now - 2000;
+      while (this.camFrameTimes.length > 0 && this.camFrameTimes[0] < cutoff) {
+        this.camFrameTimes.shift();
+      }
+      if (this.camFrameTimes.length >= 2) {
+        const span = this.camFrameTimes[this.camFrameTimes.length - 1] - this.camFrameTimes[0];
+        if (span > 0) {
+          this.state.webcamMetrics.cameraFps = Number((((this.camFrameTimes.length - 1) * 1000) / span).toFixed(1));
+          const liveCamFpsCard = document.getElementById('live-stat-cam-fps');
+          if (liveCamFpsCard && this.state.liveMode === 'webcam') {
+            liveCamFpsCard.textContent = `${this.state.webcamMetrics.cameraFps.toFixed(1)} FPS`;
+          }
+        }
+      }
+    };
+
+    if (typeof videoEl.requestVideoFrameCallback === 'function') {
+      const onVideoFrame = (now) => {
+        if (this.state.webcamState === 'stopped' || !this.state.webcamStream) return;
+        recordFrameTime(now);
+        this.camFrameCallbackId = videoEl.requestVideoFrameCallback(onVideoFrame);
+      };
+      this.camFrameCallbackId = videoEl.requestVideoFrameCallback(onVideoFrame);
+    } else {
+      const onAnimFrame = (now) => {
+        if (this.state.webcamState === 'stopped' || !this.state.webcamStream) return;
+        if (videoEl.currentTime !== this.camLastVideoTime) {
+          this.camLastVideoTime = videoEl.currentTime;
+          recordFrameTime(now);
+        }
+        this.camFrameCallbackId = requestAnimationFrame(onAnimFrame);
+      };
+      this.camFrameCallbackId = requestAnimationFrame(onAnimFrame);
+    }
+  }
+
+  stopCameraFpsMonitor() {
+    const videoEl = this.liveViewport.videoEl;
+    if (this.camFrameCallbackId !== null) {
+      if (videoEl && typeof videoEl.cancelVideoFrameCallback === 'function') {
+        try {
+          videoEl.cancelVideoFrameCallback(this.camFrameCallbackId);
+        } catch {
+          // Ignore cleanup errors if element detached
+        }
+      } else {
+        cancelAnimationFrame(this.camFrameCallbackId);
+      }
+      this.camFrameCallbackId = null;
+    }
+    this.camFrameTimes = [];
+    this.camLastVideoTime = -1;
+  }
+
+  scheduleNextWebcamFrame(delayMs = this.state.webcamIntervalMs) {
+    clearTimeout(this.webcamLoopTimer);
+    if (
+      this.state.liveMode !== 'webcam' ||
+      this.state.webcamState !== 'running' ||
+      this.state.activeView !== 'live-camera'
+    ) {
+      return;
+    }
+    this.webcamLoopTimer = setTimeout(() => {
+      this.captureAndDetectWebcamFrame();
+    }, delayMs);
+  }
+
+  async captureAndDetectWebcamFrame() {
+    if (
+      this.isFrameInFlight ||
+      this.state.liveMode !== 'webcam' ||
+      this.state.webcamState !== 'running' ||
+      this.state.activeView !== 'live-camera'
+    ) {
+      return;
+    }
+
+    const videoEl = this.liveViewport.videoEl;
+    if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
+      this.scheduleNextWebcamFrame(150);
+      return;
+    }
+
+    // Resize captured frame so longest side <= 640px before upload
+    const srcW = videoEl.videoWidth;
+    const srcH = videoEl.videoHeight;
+    const maxDim = 640;
+    const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+
+    this.captureCanvas.width = dstW;
+    this.captureCanvas.height = dstH;
+    this.captureCtx.drawImage(videoEl, 0, 0, dstW, dstH);
+
+    const frameBlob = await new Promise((resolve) => {
+      this.captureCanvas.toBlob(resolve, 'image/jpeg', 0.78);
+    });
+
+    if (!frameBlob || this.state.webcamState !== 'running') {
+      return;
+    }
+
+    this.isFrameInFlight = true;
+    this.webcamAbortController = new AbortController();
+
+    try {
+      const result = await detectWebcamFrame(
+        frameBlob,
+        0.25,
+        this.webcamAbortController.signal
+      );
+
+      if (this.state.webcamState !== 'running' || this.state.liveMode !== 'webcam') {
+        return;
+      }
+
+      this.consecutiveWebcamErrors = 0;
+      this.state.backend.online = true;
+      this.state.backend.modelLoaded = true;
+      this.state.backend.device = result.device || 'cpu';
+      this.updateBackendStatusUI();
+
+      const now = performance.now();
+      this.webcamCompletedTimes.push(now);
+      const windowCutoff = now - 5000;
+      while (this.webcamCompletedTimes.length > 0 && this.webcamCompletedTimes[0] < windowCutoff) {
+        this.webcamCompletedTimes.shift();
+      }
+
+      let procFps = 0;
+      if (this.webcamCompletedTimes.length >= 2) {
+        const span = this.webcamCompletedTimes[this.webcamCompletedTimes.length - 1] - this.webcamCompletedTimes[0];
+        if (span > 0) {
+          procFps = ((this.webcamCompletedTimes.length - 1) * 1000) / span;
+        }
+      } else if (result.inference_ms > 0) {
+        procFps = Math.min(1000 / Math.max(result.inference_ms, this.state.webcamIntervalMs), 60);
+      }
+
+      procFps = Number(procFps.toFixed(2));
+      this.state.webcamMetrics.processingFps = procFps;
+      this.state.webcamMetrics.inferenceMs = result.inference_ms;
+      this.state.webcamMetrics.frameRes = `${srcW}×${srcH} → ${result.frame?.width || dstW}×${result.frame?.height || dstH}`;
+      this.state.webcamMetrics.fpsSeries.push(procFps);
+      if (this.state.webcamMetrics.fpsSeries.length > 14) {
+        this.state.webcamMetrics.fpsSeries.shift();
+      }
+
+      this.liveViewport.setDetections(result.detections || []);
+      this.updateLiveInspector();
+    } catch (err) {
+      if (err?.isAbort) return;
+
+      this.consecutiveWebcamErrors += 1;
+      if (err?.isNetworkError) {
+        this.state.backend.online = false;
+        this.updateBackendStatusUI();
+      }
+
+      if (this.consecutiveWebcamErrors >= 3) {
+        this.showLiveError(err.message || 'Repeated live frame inference failures. Stopping webcam.');
+        this.stopWebcamSession({ quiet: true });
+        return;
+      }
+      this.showLiveError(err.message || 'Live frame detection error.');
+    } finally {
+      this.isFrameInFlight = false;
+      this.webcamAbortController = null;
+      if (
+        this.state.liveMode === 'webcam' &&
+        this.state.webcamState === 'running' &&
+        this.state.activeView === 'live-camera'
+      ) {
+        this.scheduleNextWebcamFrame(this.state.webcamIntervalMs);
+      }
+    }
+  }
+
   renderLiveScene() {
-    if (this.state.liveMode === 'webcam' && this.state.webcamStream) {
+    if (this.state.liveMode === 'webcam') {
+      this.syncLiveModeUI();
       this.updateLiveInspector();
       return;
     }
@@ -834,22 +1284,64 @@ class StudioApp {
     const hudRes = document.getElementById('live-hud-res');
     if (hudSource) hudSource.textContent = scene.name;
     if (hudRes) hudRes.textContent = scene.resolution;
+    this.syncLiveModeUI();
     this.updateLiveInspector();
   }
 
   updateLiveInspector() {
     const filtered = this.liveViewport.getFilteredDetections();
-    const latestFps = this.state.fpsSeries[this.state.fpsSeries.length - 1] || 43.2;
+    const filteredCount = filtered.length;
+    const avgConf = filteredCount
+      ? (filtered.reduce((sum, d) => sum + d.confidence, 0) / filteredCount) * 100
+      : 0;
 
+    const hudSource = document.getElementById('live-hud-source');
+    const hudRes = document.getElementById('live-hud-res');
     const liveFpsEl = document.getElementById('live-hud-fps');
+    const liveCamFpsCard = document.getElementById('live-stat-cam-fps');
     const liveFpsCard = document.getElementById('live-stat-fps');
     const liveLatCard = document.getElementById('live-stat-latency');
     const liveCountCard = document.getElementById('live-stat-count');
+    const liveAvgConfCard = document.getElementById('live-stat-avg-conf');
 
+    if (this.state.liveMode === 'webcam') {
+      const m = this.state.webcamMetrics;
+      const stateLabel = this.state.webcamState.toUpperCase();
+      if (hudSource) hudSource.textContent = `WEBCAM · YOLO26n CPU (${stateLabel})`;
+      if (hudRes) hudRes.textContent = m.frameRes || '--';
+      if (liveFpsEl) {
+        const procTxt = m.processingFps ? `${m.processingFps.toFixed(1)} proc FPS` : stateLabel;
+        liveFpsEl.textContent = `${procTxt} · LIVE`;
+      }
+      if (liveCamFpsCard) {
+        liveCamFpsCard.textContent = m.cameraFps ? `${m.cameraFps.toFixed(1)} FPS` : '--';
+      }
+      if (liveFpsCard) {
+        liveFpsCard.textContent = m.processingFps ? `${m.processingFps.toFixed(1)} FPS` : '--';
+      }
+      if (liveLatCard) {
+        liveLatCard.textContent = m.inferenceMs !== null ? `${m.inferenceMs.toFixed(1)} ms` : '--';
+      }
+      if (liveCountCard) liveCountCard.textContent = String(filteredCount);
+      if (liveAvgConfCard) {
+        liveAvgConfCard.textContent = filteredCount ? `${avgConf.toFixed(1)}%` : '0.0%';
+      }
+
+      this.renderDetectionList('live-detection-list', filtered, this.liveViewport);
+      const sparkSeries = m.fpsSeries.length >= 2 ? m.fpsSeries : [0, m.processingFps || 0];
+      this.renderSparkline('live-fps-sparkline', sparkSeries);
+      return;
+    }
+
+    const latestFps = this.state.fpsSeries[this.state.fpsSeries.length - 1] || 43.2;
     if (liveFpsEl) liveFpsEl.textContent = `${latestFps.toFixed(1)} FPS · DEMO DATA`;
+    if (liveCamFpsCard) liveCamFpsCard.textContent = 'Simulated';
     if (liveFpsCard) liveFpsCard.textContent = `${latestFps.toFixed(1)} FPS`;
     if (liveLatCard) liveLatCard.textContent = `${(1000 / latestFps).toFixed(1)} ms`;
-    if (liveCountCard) liveCountCard.textContent = String(filtered.length);
+    if (liveCountCard) liveCountCard.textContent = String(filteredCount);
+    if (liveAvgConfCard) {
+      liveAvgConfCard.textContent = filteredCount ? `${avgConf.toFixed(1)}%` : '0.0%';
+    }
 
     this.renderDetectionList('live-detection-list', filtered, this.liveViewport);
     this.renderSparkline('live-fps-sparkline', this.state.fpsSeries);
@@ -857,6 +1349,7 @@ class StudioApp {
 
   captureLiveSnapshot() {
     const filtered = this.liveViewport.getFilteredDetections();
+    const isWebcam = this.state.liveMode === 'webcam';
     const scene = DEMO_SCENES[this.state.liveSceneId] || DEMO_SCENES['cam-01'];
     const now = new Date();
     const ts = now.toISOString().replace('T', ' ').slice(0, 19);
@@ -870,23 +1363,30 @@ class StudioApp {
       ? filtered.reduce((s, d) => s + d.confidence, 0) / filtered.length
       : 0;
 
+    const latencyMs = isWebcam
+      ? Number((this.state.webcamMetrics.inferenceMs || 0).toFixed(1))
+      : Number((1000 / (this.state.fpsSeries.at(-1) || 43)).toFixed(1));
+
     const newRecord = {
       id: `EVT-${Math.floor(9050 + Math.random() * 900)}`,
       timestamp: ts,
-      source: this.state.liveMode === 'webcam' ? 'Local Webcam Preview' : scene.name,
+      source: isWebcam ? 'Live Webcam (YOLO26n)' : scene.name,
       sourceType: 'Live Stream',
-      sceneId: scene.id,
+      sceneId: isWebcam ? null : scene.id,
+      isDemo: !isWebcam,
       objects: objects.length ? objects : [{ label: 'none', count: 0 }],
       totalCount: filtered.length,
       avgConfidence,
-      latencyMs: Number((1000 / (this.state.fpsSeries.at(-1) || 43)).toFixed(1)),
-      status: 'Snapshot (Demo)'
+      latencyMs,
+      status: isWebcam ? 'YOLO26n (Webcam)' : 'Snapshot (Demo)'
     };
 
     this.state.history.unshift(newRecord);
     this.renderRecentActivity();
     this.renderHistoryTable();
-    this.showToast(`Captured demo snapshot ${newRecord.id} (${filtered.length} objects)`);
+    this.showToast(
+      `Captured ${isWebcam ? 'live' : 'demo'} snapshot ${newRecord.id} (${filtered.length} objects)`
+    );
   }
 
   renderDetectionList(containerId, detections, viewportInstance) {
@@ -1158,7 +1658,7 @@ class StudioApp {
 
       if (this.state.activeView === 'dashboard') {
         this.renderDashboardScene();
-      } else if (this.state.activeView === 'live-camera') {
+      } else if (this.state.activeView === 'live-camera' && this.state.liveMode === 'simulated') {
         this.renderLiveScene();
       }
     }, 900);

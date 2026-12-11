@@ -447,7 +447,7 @@
           <div class="view-header">
             <div>
               <h1 class="view-title">Live Camera Monitor</h1>
-              <p class="view-subtitle">Switch between simulated surveillance streams and browser webcam preview.</p>
+              <p class="view-subtitle">Switch between simulated surveillance streams and real-time YOLO26n browser webcam inference.</p>
             </div>
             <div class="view-actions">
               <button type="button" id="live-mode-sim" class="btn btn--sm is-toggled">Simulated Stream</button>
@@ -459,19 +459,25 @@
             </div>
           </div>
 
-          <div id="live-webcam-notice" class="panel" style="display: none; padding: 11px 16px; border-color: var(--accent-amber-border); color: var(--accent-amber); font-size: 12.5px;"></div>
+          <div id="live-error-banner" class="error-banner" role="alert">
+            <span id="live-error-text"></span>
+            <button type="button" id="live-error-close" class="btn btn--ghost btn--sm" aria-label="Dismiss error">✕</button>
+          </div>
 
           <div class="monitoring-grid">
             <section class="panel" aria-label="Live Stream Viewport">
               <div class="panel-header">
                 <div class="panel-title-wrap">
-                  <span class="status-dot pulse-dot"></span>
+                  <span id="live-status-dot" class="status-dot pulse-dot"></span>
                   <h2 class="panel-title">Live Feed Viewport</h2>
-                  <span class="demo-badge">DEMO DATA</span>
+                  <span id="live-stage-badge" class="demo-badge">DEMO DATA</span>
                 </div>
                 <div class="control-group">
                   <button type="button" id="live-play-btn" class="btn btn--sm">Pause Stream</button>
-                  <button type="button" id="live-snapshot-btn" class="btn btn--primary btn--sm">Capture Snapshot</button>
+                  <button type="button" id="live-cam-start-btn" class="btn btn--primary btn--sm" style="display: none;">Start</button>
+                  <button type="button" id="live-cam-pause-btn" class="btn btn--sm" style="display: none;" disabled>Pause</button>
+                  <button type="button" id="live-cam-stop-btn" class="btn btn--sm" style="display: none;" disabled>Stop</button>
+                  <button type="button" id="live-snapshot-btn" class="btn btn--sm">Capture Snapshot</button>
                 </div>
               </div>
 
@@ -481,6 +487,10 @@
                 <div id="live-hud-grid" class="viewport-hud-grid"></div>
                 <div id="live-scanline" class="viewport-scanline"></div>
                 <div id="live-bbox-layer" class="bbox-layer"></div>
+
+                <div id="live-idle-overlay" class="viewport-loading-overlay">
+                  <div class="loading-text" style="color: var(--text-secondary);">Webcam idle — click Start to activate camera &amp; YOLO26n detection</div>
+                </div>
 
                 <div class="reticle reticle--tl"></div>
                 <div class="reticle reticle--tr"></div>
@@ -500,6 +510,16 @@
               <div class="viewport-controls">
                 <div class="control-group">
                   <button type="button" id="live-boxes-btn" class="btn btn--sm is-toggled">Boxes: On</button>
+                  <button type="button" id="live-labels-btn" class="btn btn--sm is-toggled">Labels: On</button>
+                  <div id="live-interval-wrap" class="slider-control" style="display: none;">
+                    <label for="live-interval-select" class="slider-label">Interval</label>
+                    <select id="live-interval-select" class="select" style="height: 26px; font-size: 11.5px; padding: 0 8px;" aria-label="Webcam processing interval">
+                      <option value="250">250ms</option>
+                      <option value="500" selected>500ms</option>
+                      <option value="750">750ms</option>
+                      <option value="1000">1000ms</option>
+                    </select>
+                  </div>
                 </div>
                 <div class="slider-control">
                   <label for="live-threshold" class="slider-label">Confidence Threshold</label>
@@ -514,24 +534,26 @@
                 <div class="panel-header">
                   <div class="panel-title-wrap">
                     <h2 class="panel-title">Stream Telemetry</h2>
-                    <span class="demo-badge">DEMO DATA</span>
+                    <span id="live-telemetry-badge" class="demo-badge">DEMO DATA</span>
                   </div>
                 </div>
                 <div class="panel-body" style="display: flex; flex-direction: column; gap: 14px;">
                   <div class="meta-list">
-                    <div class="meta-row"><span class="meta-key">Throughput</span><span id="live-stat-fps" class="meta-val">43.2 FPS</span></div>
-                    <div class="meta-row"><span class="meta-key">Frame Latency</span><span id="live-stat-latency" class="meta-val">23.1 ms</span></div>
-                    <div class="meta-row"><span class="meta-key">Tracked Objects</span><span id="live-stat-count" class="meta-val">6</span></div>
+                    <div class="meta-row"><span class="meta-key">Camera FPS</span><span id="live-stat-cam-fps" class="meta-val">Simulated</span></div>
+                    <div class="meta-row"><span class="meta-key">Processing FPS</span><span id="live-stat-fps" class="meta-val">43.2 FPS</span></div>
+                    <div class="meta-row"><span class="meta-key">Inference Latency</span><span id="live-stat-latency" class="meta-val">23.1 ms</span></div>
+                    <div class="meta-row"><span class="meta-key">Objects Detected</span><span id="live-stat-count" class="meta-val">6</span></div>
+                    <div class="meta-row"><span class="meta-key">Avg Confidence</span><span id="live-stat-avg-conf" class="meta-val">89.6%</span></div>
                   </div>
                   <svg id="live-fps-sparkline" class="sparkline-svg" viewBox="0 0 320 72" preserveAspectRatio="none" aria-label="Live FPS telemetry graph"></svg>
                 </div>
               </section>
 
-              <section class="panel" aria-label="Active Tracked Objects">
+              <section class="panel" aria-label="Active Detections">
                 <div class="panel-header">
                   <div class="panel-title-wrap">
                     <h2 class="panel-title">Active Detections</h2>
-                    <span class="demo-badge">DEMO DATA</span>
+                    <span id="live-detections-badge" class="demo-badge">DEMO DATA</span>
                   </div>
                 </div>
                 <div class="panel-body">

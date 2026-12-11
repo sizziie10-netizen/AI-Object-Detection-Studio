@@ -10,7 +10,14 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .config import BASE_CONFIDENCE, INFERENCE_DEVICE, MODEL_PATH, WEIGHTS_DIR
+from .config import (
+    BASE_CONFIDENCE,
+    FRAME_IMG_SIZE,
+    FRAME_MAX_DIM,
+    INFERENCE_DEVICE,
+    MODEL_PATH,
+    WEIGHTS_DIR,
+)
 
 
 class InvalidImageError(ValueError):
@@ -62,24 +69,40 @@ class ObjectDetector:
             )
         return frame
 
-    def detect_image(
-        self,
-        image_bytes: bytes,
-        conf: float = BASE_CONFIDENCE,
-    ) -> dict[str, Any]:
-        """Decode image with OpenCV and run CPU YOLO26n object detection."""
-        frame = self.decode_image(image_bytes)
+    @staticmethod
+    def _resize_if_needed(frame: np.ndarray, max_dim: int) -> np.ndarray:
+        """Downscale frame proportionally if longest side exceeds max_dim."""
         img_h, img_w = frame.shape[:2]
+        longest = max(img_h, img_w)
+        if longest <= max_dim:
+            return frame
+        scale = max_dim / float(longest)
+        new_w = max(1, int(round(img_w * scale)))
+        new_h = max(1, int(round(img_h * scale)))
+        return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
+    def _run_inference(
+        self,
+        frame: np.ndarray,
+        conf: float = BASE_CONFIDENCE,
+        imgsz: int | None = None,
+        include_px: bool = True,
+    ) -> dict[str, Any]:
+        """Run CPU YOLO26n inference on a decoded BGR frame and format results."""
+        img_h, img_w = frame.shape[:2]
         model = self._get_model()
 
+        predict_kwargs: dict[str, Any] = {
+            "source": frame,
+            "device": self.device,
+            "conf": conf,
+            "verbose": False,
+        }
+        if imgsz is not None:
+            predict_kwargs["imgsz"] = imgsz
+
         start_time = time.perf_counter()
-        results = model.predict(
-            source=frame,
-            device=self.device,
-            conf=conf,
-            verbose=False,
-        )
+        results = model.predict(**predict_kwargs)
         inference_ms = round((time.perf_counter() - start_time) * 1000.0, 2)
 
         detections: list[dict[str, Any]] = []
@@ -113,20 +136,20 @@ class ObjectDetector:
                     confidence = round(float(score), 4)
 
                     class_counts[label] = class_counts.get(label, 0) + 1
-                    detections.append(
-                        {
-                            "id": f"det-{idx}",
-                            "label": label,
-                            "confidence": confidence,
-                            "bbox": [x_pct, y_pct, w_pct, h_pct],
-                            "bbox_px": [
-                                round(x1, 1),
-                                round(y1, 1),
-                                round(x2, 1),
-                                round(y2, 1),
-                            ],
-                        }
-                    )
+                    item: dict[str, Any] = {
+                        "id": f"det-{idx}",
+                        "label": label,
+                        "confidence": confidence,
+                        "bbox": [x_pct, y_pct, w_pct, h_pct],
+                    }
+                    if include_px:
+                        item["bbox_px"] = [
+                            round(x1, 1),
+                            round(y1, 1),
+                            round(x2, 1),
+                            round(y2, 1),
+                        ]
+                    detections.append(item)
 
         detections.sort(key=lambda item: item["confidence"], reverse=True)
         count = len(detections)
@@ -141,12 +164,46 @@ class ObjectDetector:
             "model_loaded": True,
             "inference_ms": inference_ms,
             "base_threshold": conf,
-            "image": {"width": int(img_w), "height": int(img_h)},
+            "width": int(img_w),
+            "height": int(img_h),
             "count": count,
             "avg_confidence": avg_confidence,
             "class_counts": class_counts,
             "detections": detections,
         }
+
+    def detect_image(
+        self,
+        image_bytes: bytes,
+        conf: float = BASE_CONFIDENCE,
+    ) -> dict[str, Any]:
+        """Decode uploaded image with OpenCV and run CPU YOLO26n detection."""
+        frame = self.decode_image(image_bytes)
+        output = self._run_inference(frame=frame, conf=conf, include_px=True)
+        width = output.pop("width")
+        height = output.pop("height")
+        output["image"] = {"width": width, "height": height}
+        return output
+
+    def detect_frame(
+        self,
+        frame_bytes: bytes,
+        conf: float = BASE_CONFIDENCE,
+        max_dim: int = FRAME_MAX_DIM,
+    ) -> dict[str, Any]:
+        """Decode live webcam frame, enforce max dimension, and run CPU YOLO26n."""
+        frame = self.decode_image(frame_bytes)
+        frame = self._resize_if_needed(frame, max_dim=max_dim)
+        output = self._run_inference(
+            frame=frame,
+            conf=conf,
+            imgsz=FRAME_IMG_SIZE,
+            include_px=False,
+        )
+        width = output.pop("width")
+        height = output.pop("height")
+        output["frame"] = {"width": width, "height": height}
+        return output
 
 
 detector = ObjectDetector()
