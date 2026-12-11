@@ -1,0 +1,65 @@
+"""Flask entry point for AI Object Detection Studio (Phase 2)."""
+
+from __future__ import annotations
+
+from flask import Flask, jsonify, request, send_from_directory
+
+from backend.config import BASE_DIR, HOST, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, PORT
+from backend.routes import api_bp
+
+
+def create_app() -> Flask:
+    """Create and configure the Flask application with strict static serving."""
+    # Disable Flask's default static folder so backend/, weights/, .env, and .git/ are never exposed.
+    app = Flask(__name__, static_folder=None)
+    app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+
+    app.register_blueprint(api_bp)
+
+    @app.get("/")
+    def serve_index():
+        return send_from_directory(BASE_DIR, "index.html")
+
+    @app.get("/index.html")
+    def serve_index_alias():
+        return send_from_directory(BASE_DIR, "index.html")
+
+    @app.get("/css/<path:filename>")
+    def serve_css(filename: str):
+        return send_from_directory(BASE_DIR / "css", filename)
+
+    @app.get("/js/<path:filename>")
+    def serve_js(filename: str):
+        return send_from_directory(BASE_DIR / "js", filename)
+
+    @app.errorhandler(413)
+    def handle_payload_too_large(_err):
+        return (
+            jsonify(
+                {
+                    "status": "error",
+                    "error": f"Uploaded file exceeds maximum allowed size of {MAX_UPLOAD_MB} MB.",
+                }
+            ),
+            413,
+        )
+
+    @app.errorhandler(404)
+    def handle_not_found(_err):
+        if request.path.startswith("/api/"):
+            return jsonify({"status": "error", "error": "API endpoint not found."}), 404
+        return ("Not Found", 404)
+
+    @app.errorhandler(405)
+    def handle_method_not_allowed(_err):
+        if request.path.startswith("/api/"):
+            return jsonify({"status": "error", "error": "Method not allowed."}), 405
+        return ("Method Not Allowed", 405)
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    app.run(host=HOST, port=PORT, debug=False, threaded=True)

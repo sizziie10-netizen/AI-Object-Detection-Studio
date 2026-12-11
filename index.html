@@ -92,7 +92,7 @@
           </div>
           <div class="pipeline-row">
             <span class="pipeline-key">Backend API</span>
-            <span class="pipeline-val">Phase 2 Pending</span>
+            <span id="sidebar-backend-status" class="pipeline-val">Checking...</span>
           </div>
           <div class="pipeline-row">
             <span class="pipeline-key">Telemetry</span>
@@ -122,9 +122,9 @@
         <div class="topbar-right">
           <span class="model-badge">YOLO26n · OpenCV</span>
           <span class="demo-badge">DEMO DATA</span>
-          <span class="status-pill status-pill--online">
-            <span class="status-dot pulse-dot"></span>
-            <span><span class="topbar-status-prefix">UI Ready · </span>Preview</span>
+          <span id="topbar-backend-pill" class="status-pill status-pill--online">
+            <span id="topbar-backend-dot" class="status-dot pulse-dot"></span>
+            <span id="topbar-backend-text"><span class="topbar-status-prefix">UI Ready · </span>Preview</span>
           </span>
         </div>
       </header>
@@ -324,7 +324,7 @@
           <div class="view-header">
             <div>
               <h1 class="view-title">Image Detection</h1>
-              <p class="view-subtitle">Upload a local image to preview bounding-box overlays and threshold filtering before backend wiring.</p>
+              <p class="view-subtitle">Upload an image to run local YOLO26n CPU object detection and filter results dynamically.</p>
             </div>
             <div class="view-actions">
               <button type="button" id="load-sample-crosswalk" class="btn btn--sm">Sample: Crosswalk</button>
@@ -346,10 +346,15 @@
               </div>
               <div>
                 <div class="dropzone-title">Drop an image here, or browse from disk</div>
-                <div class="dropzone-sub">Supports PNG, JPG, WEBP. Runs client-side preview with simulated DEMO DATA detections.</div>
+                <div id="upload-dropzone-sub" class="dropzone-sub">Supports PNG, JPG, WEBP (max 10 MB). Runs real YOLO26n CPU inference via Flask + OpenCV.</div>
               </div>
             </div>
             <button type="button" id="upload-browse-btn" class="btn btn--primary">Select Image</button>
+          </div>
+
+          <div id="img-error-banner" class="error-banner" role="alert">
+            <span id="img-error-text"></span>
+            <button type="button" id="img-error-close" class="btn btn--ghost btn--sm" aria-label="Dismiss error">✕</button>
           </div>
 
           <div class="split-grid-equal">
@@ -357,7 +362,7 @@
               <div class="panel-header">
                 <div class="panel-title-wrap">
                   <h2 class="panel-title">Image Inspection Stage</h2>
-                  <span class="demo-badge">DEMO DATA</span>
+                  <span id="img-stage-badge" class="demo-badge">DEMO DATA</span>
                 </div>
               </div>
 
@@ -367,6 +372,11 @@
                 <div id="img-hud-grid" class="viewport-hud-grid"></div>
                 <div id="img-bbox-layer" class="bbox-layer"></div>
 
+                <div id="img-loading-overlay" class="viewport-loading-overlay" aria-live="polite">
+                  <div class="loading-spinner"></div>
+                  <div id="img-loading-text" class="loading-text">Running YOLO26n inference on CPU...</div>
+                </div>
+
                 <div class="reticle reticle--tl"></div>
                 <div class="reticle reticle--tr"></div>
                 <div class="reticle reticle--bl"></div>
@@ -374,11 +384,11 @@
 
                 <div class="viewport-hud-top">
                   <span id="img-hud-source" class="hud-chip">Sample · Urban Crosswalk Frame</span>
-                  <span class="hud-chip">SIMULATED BBOX OVERLAY · DEMO DATA</span>
+                  <span id="img-hud-mode" class="hud-chip">SIMULATED BBOX OVERLAY · DEMO DATA</span>
                 </div>
                 <div class="viewport-hud-bottom">
                   <span id="img-hud-res" class="hud-chip">1600×900</span>
-                  <span class="hud-chip">YOLO26n · Frontend Preview</span>
+                  <span id="img-hud-pipeline" class="hud-chip">YOLO26n · Demo Preset</span>
                 </div>
               </div>
 
@@ -408,16 +418,18 @@
                     <div class="meta-row"><span class="meta-key">Source Name</span><span id="img-meta-name" class="meta-val">Sample · Urban Crosswalk Frame</span></div>
                     <div class="meta-row"><span class="meta-key">Resolution</span><span id="img-meta-dim" class="meta-val">1600×900</span></div>
                     <div class="meta-row"><span class="meta-key">File Size</span><span id="img-meta-size" class="meta-val">Demo Frame</span></div>
-                    <div class="meta-row"><span class="meta-key">Detections</span><span id="img-meta-count" class="meta-val">5 objects (Demo)</span></div>
+                    <div class="meta-row"><span class="meta-key">Objects Detected</span><span id="img-meta-count" class="meta-val">5 objects</span></div>
+                    <div class="meta-row"><span class="meta-key">Avg Confidence</span><span id="img-meta-avg-conf" class="meta-val">87.8%</span></div>
+                    <div class="meta-row"><span class="meta-key">Inference Time</span><span id="img-meta-latency" class="meta-val">Demo Preset</span></div>
                   </div>
                 </div>
               </section>
 
-              <section class="panel" aria-label="Simulated Image Detections">
+              <section class="panel" aria-label="Detected Objects">
                 <div class="panel-header">
                   <div class="panel-title-wrap">
                     <h2 class="panel-title">Detected Objects</h2>
-                    <span class="demo-badge">DEMO DATA</span>
+                    <span id="img-detections-badge" class="demo-badge">DEMO DATA</span>
                   </div>
                 </div>
                 <div class="panel-body">

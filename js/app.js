@@ -13,6 +13,7 @@ import {
 } from './mockData.js';
 import { DetectionViewport } from './viewport.js';
 import { initNavigation } from './navigation.js';
+import { checkBackendHealth, detectImageFile } from './apiService.js';
 
 class StudioApp {
   constructor() {
@@ -33,7 +34,16 @@ class StudioApp {
         sizeLabel: 'Demo Preset',
         dimensions: '1600×900',
         src: null,
+        isDemo: true,
+        inferenceMs: null,
+        model: 'yolo26n',
+        device: 'demo',
         detections: DEMO_SCENES['sample-crosswalk'].detections
+      },
+      backend: {
+        online: false,
+        modelLoaded: false,
+        device: 'cpu'
       },
       webcamStream: null,
       liveMode: 'simulated' // 'simulated' | 'webcam'
@@ -65,6 +75,46 @@ class StudioApp {
     this.renderRecentActivity();
     this.renderHistoryTable();
     this.startClockAndSimulation();
+    this.refreshBackendStatus();
+  }
+
+  async refreshBackendStatus() {
+    const health = await checkBackendHealth();
+    this.state.backend = {
+      online: Boolean(health.online),
+      modelLoaded: Boolean(health.model_loaded),
+      device: health.device || 'cpu'
+    };
+    this.updateBackendStatusUI();
+  }
+
+  updateBackendStatusUI() {
+    const { online, modelLoaded, device } = this.state.backend;
+    const sidebarVal = document.getElementById('sidebar-backend-status');
+    const topbarText = document.getElementById('topbar-backend-text');
+    const topbarDot = document.getElementById('topbar-backend-dot');
+    const dropSub = document.getElementById('upload-dropzone-sub');
+
+    if (online) {
+      const stateWord = modelLoaded ? 'Model Loaded' : 'Lazy Ready';
+      if (sidebarVal) sidebarVal.textContent = `Online · ${device.toUpperCase()} (${stateWord})`;
+      if (topbarText) {
+        topbarText.innerHTML = `<span class="topbar-status-prefix">Backend Online · </span>${modelLoaded ? 'YOLO26n Loaded' : 'YOLO26n Ready'}`;
+      }
+      if (topbarDot) topbarDot.classList.remove('status-dot--amber');
+      if (dropSub) {
+        dropSub.textContent = 'Supports PNG, JPG, WEBP (max 10 MB). Runs real YOLO26n CPU inference via Flask + OpenCV.';
+      }
+    } else {
+      if (sidebarVal) sidebarVal.textContent = 'Offline (Demo Fallback)';
+      if (topbarText) {
+        topbarText.innerHTML = '<span class="topbar-status-prefix">Preview Mode · </span>Demo';
+      }
+      if (topbarDot) topbarDot.classList.add('status-dot--amber');
+      if (dropSub) {
+        dropSub.textContent = 'Flask backend offline — uploads preview locally with simulated DEMO DATA.';
+      }
+    }
   }
 
   initViewports() {
@@ -236,6 +286,10 @@ class StudioApp {
     }
     if (copyJsonBtn) {
       copyJsonBtn.addEventListener('click', () => this.copyDetectionJson());
+    }
+    const errCloseBtn = document.getElementById('img-error-close');
+    if (errCloseBtn) {
+      errCloseBtn.addEventListener('click', () => this.hideImageError());
     }
   }
 
@@ -454,6 +508,8 @@ class StudioApp {
   }
 
   renderImageSample(sceneId) {
+    this.hideImageError();
+    this.setImageLoading(false);
     const scene = DEMO_SCENES[sceneId] || DEMO_SCENES['sample-crosswalk'];
     this.state.uploadedImage = {
       name: scene.name,
@@ -461,70 +517,242 @@ class StudioApp {
       dimensions: scene.resolution,
       src: null,
       sceneId,
+      isDemo: true,
+      inferenceMs: null,
+      model: 'yolo26n',
+      device: 'demo',
       detections: scene.detections
     };
     this.imageViewport.showScene(scene, 0);
     this.updateImageInspector();
   }
 
+  setImageLoading(loading, message = 'Running YOLO26n inference on CPU...') {
+    const overlay = document.getElementById('img-loading-overlay');
+    const textEl = document.getElementById('img-loading-text');
+    if (textEl) textEl.textContent = message;
+    if (overlay) overlay.classList.toggle('is-active', loading);
+  }
+
+  showImageError(message) {
+    const banner = document.getElementById('img-error-banner');
+    const textEl = document.getElementById('img-error-text');
+    if (textEl) textEl.textContent = message;
+    if (banner) banner.classList.add('is-visible');
+  }
+
+  hideImageError() {
+    const banner = document.getElementById('img-error-banner');
+    if (banner) banner.classList.remove('is-visible');
+  }
+
   handleImageFile(file) {
-    if (!file.type.startsWith('image/')) {
-      this.showToast('Please select a valid image file (PNG, JPG, WEBP).');
+    this.hideImageError();
+    const allowedTypes = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp'];
+    const ext = file.name.includes('.') ? file.name.split('.').pop().toLowerCase() : '';
+    const allowedExts = ['png', 'jpg', 'jpeg', 'webp'];
+
+    if (!allowedTypes.includes(file.type) && !allowedExts.includes(ext)) {
+      const msg = `Unsupported file "${file.name}". Please choose a PNG, JPG, JPEG, or WEBP image.`;
+      this.showImageError(msg);
+      this.showToast(msg);
+      return;
+    }
+
+    if (file.size > 10 * 1024 * 1024) {
+      const msg = `"${file.name}" exceeds the 10 MB upload limit.`;
+      this.showImageError(msg);
+      this.showToast(msg);
       return;
     }
 
     const reader = new FileReader();
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       const dataUrl = e.target?.result;
       if (!dataUrl) return;
 
-      const probe = new Image();
-      probe.onload = () => {
-        const sizeKb = (file.size / 1024).toFixed(1);
+      const sizeKb = (file.size / 1024).toFixed(1);
+
+      // Show immediate image preview while waiting for backend inference
+      this.state.uploadedImage = {
+        name: file.name,
+        sizeLabel: `${sizeKb} KB`,
+        dimensions: 'Detecting...',
+        src: dataUrl,
+        sceneId: null,
+        isDemo: false,
+        inferenceMs: null,
+        model: 'yolo26n',
+        device: 'cpu',
+        detections: []
+      };
+      this.imageViewport.showUploadedImage(dataUrl, []);
+      this.updateImageInspector();
+
+      const loadingMsg = this.state.backend.modelLoaded
+        ? 'Running YOLO26n inference on CPU...'
+        : 'Running YOLO26n inference on CPU (first request loads model)...';
+      this.setImageLoading(true, loadingMsg);
+
+      try {
+        const result = await detectImageFile(file, 0.25);
+        this.state.backend.online = true;
+        this.state.backend.modelLoaded = true;
+        this.state.backend.device = result.device || 'cpu';
+        this.updateBackendStatusUI();
+
+        const dims = `${result.image?.width || 0}×${result.image?.height || 0}`;
         this.state.uploadedImage = {
           name: file.name,
           sizeLabel: `${sizeKb} KB`,
-          dimensions: `${probe.naturalWidth}×${probe.naturalHeight}`,
+          dimensions: dims,
           src: dataUrl,
           sceneId: null,
-          detections: DEMO_UPLOAD_FALLBACK_DETECTIONS
+          isDemo: false,
+          inferenceMs: result.inference_ms,
+          model: result.model || 'yolo26n',
+          device: result.device || 'cpu',
+          detections: result.detections || []
         };
-        this.imageViewport.showUploadedImage(dataUrl, DEMO_UPLOAD_FALLBACK_DETECTIONS);
+
+        this.imageViewport.showUploadedImage(dataUrl, result.detections || []);
         this.updateImageInspector();
-        this.showToast(`Loaded "${file.name}" (${probe.naturalWidth}×${probe.naturalHeight}) with demo overlay`);
-      };
-      probe.src = dataUrl;
+        this.recordRealImageDetection(file.name, result);
+        this.showToast(
+          `YOLO26n detected ${result.count} object${result.count === 1 ? '' : 's'} in ${result.inference_ms} ms`
+        );
+      } catch (err) {
+        if (err.isNetworkError) {
+          this.state.backend.online = false;
+          this.updateBackendStatusUI();
+          this.showImageError(
+            'Flask backend is offline. Showing local preview with simulated DEMO DATA.'
+          );
+          const probe = new Image();
+          probe.onload = () => {
+            this.state.uploadedImage = {
+              name: file.name,
+              sizeLabel: `${sizeKb} KB`,
+              dimensions: `${probe.naturalWidth}×${probe.naturalHeight}`,
+              src: dataUrl,
+              sceneId: null,
+              isDemo: true,
+              inferenceMs: null,
+              model: 'yolo26n',
+              device: 'demo',
+              detections: DEMO_UPLOAD_FALLBACK_DETECTIONS
+            };
+            this.imageViewport.showUploadedImage(dataUrl, DEMO_UPLOAD_FALLBACK_DETECTIONS);
+            this.updateImageInspector();
+          };
+          probe.src = dataUrl;
+        } else {
+          this.showImageError(err.message || 'Image detection failed.');
+          this.showToast(err.message || 'Image detection failed.');
+        }
+      } finally {
+        this.setImageLoading(false);
+      }
     };
     reader.readAsDataURL(file);
+  }
+
+  recordRealImageDetection(filename, result) {
+    const now = new Date();
+    const ts = now.toISOString().replace('T', ' ').slice(0, 19);
+    const counts = result.class_counts || {};
+    const objects = Object.entries(counts).map(([label, count]) => ({ label, count }));
+
+    const record = {
+      id: `EVT-${Math.floor(9100 + Math.random() * 899)}`,
+      timestamp: ts,
+      source: filename,
+      sourceType: 'Image Upload',
+      sceneId: null,
+      isDemo: false,
+      objects: objects.length ? objects : [{ label: 'none', count: 0 }],
+      totalCount: result.count || 0,
+      avgConfidence: result.avg_confidence || 0,
+      latencyMs: result.inference_ms || 0,
+      status: 'YOLO26n (CPU)'
+    };
+
+    this.state.history.unshift(record);
+    this.renderRecentActivity();
+    this.renderHistoryTable();
   }
 
   updateImageInspector() {
     const meta = this.state.uploadedImage;
     const filtered = this.imageViewport.getFilteredDetections();
+    const filteredCount = filtered.length;
+    const avgConf = filteredCount
+      ? (filtered.reduce((sum, d) => sum + d.confidence, 0) / filteredCount) * 100
+      : 0;
 
     const elName = document.getElementById('img-meta-name');
     const elDim = document.getElementById('img-meta-dim');
     const elSize = document.getElementById('img-meta-size');
     const elCount = document.getElementById('img-meta-count');
+    const elAvgConf = document.getElementById('img-meta-avg-conf');
+    const elLatency = document.getElementById('img-meta-latency');
+
     const hudSource = document.getElementById('img-hud-source');
     const hudRes = document.getElementById('img-hud-res');
+    const hudMode = document.getElementById('img-hud-mode');
+    const hudPipeline = document.getElementById('img-hud-pipeline');
+    const stageBadge = document.getElementById('img-stage-badge');
+    const detBadge = document.getElementById('img-detections-badge');
 
     if (elName) elName.textContent = meta.name;
     if (elDim) elDim.textContent = meta.dimensions;
     if (elSize) elSize.textContent = meta.sizeLabel;
-    if (elCount) elCount.textContent = `${filtered.length} objects (Demo)`;
+    if (elCount) {
+      elCount.textContent = `${filteredCount} object${filteredCount === 1 ? '' : 's'}${meta.isDemo ? ' (Demo)' : ''}`;
+    }
+    if (elAvgConf) {
+      elAvgConf.textContent = filteredCount ? `${avgConf.toFixed(1)}%` : '0.0%';
+    }
+    if (elLatency) {
+      elLatency.textContent = meta.inferenceMs !== null ? `${meta.inferenceMs.toFixed(1)} ms (CPU)` : 'Demo Preset';
+    }
+
     if (hudSource) hudSource.textContent = meta.name;
     if (hudRes) hudRes.textContent = meta.dimensions;
+
+    const badgeText = meta.isDemo ? 'DEMO DATA' : 'LIVE INFERENCE';
+    const badgeClass = meta.isDemo ? 'demo-badge' : 'live-badge';
+    if (stageBadge) {
+      stageBadge.textContent = badgeText;
+      stageBadge.className = badgeClass;
+    }
+    if (detBadge) {
+      detBadge.textContent = badgeText;
+      detBadge.className = badgeClass;
+    }
+    if (hudMode) {
+      hudMode.textContent = meta.isDemo
+        ? 'SIMULATED BBOX OVERLAY · DEMO DATA'
+        : 'YOLO26n CPU INFERENCE · LIVE';
+    }
+    if (hudPipeline) {
+      hudPipeline.textContent = meta.isDemo
+        ? 'YOLO26n · Demo Preset'
+        : `YOLO26n · CPU (${meta.inferenceMs ?? '--'} ms)`;
+    }
 
     this.renderDetectionList('img-detection-list', filtered, this.imageViewport);
   }
 
   copyDetectionJson() {
     const filtered = this.imageViewport.getFilteredDetections();
+    const meta = this.state.uploadedImage;
     const payload = {
-      model: 'yolo26n (demo-mode)',
-      source: this.state.uploadedImage.name,
-      dimensions: this.state.uploadedImage.dimensions,
+      model: meta.isDemo ? 'yolo26n (demo-mode)' : meta.model || 'yolo26n',
+      device: meta.device || 'cpu',
+      inference_ms: meta.inferenceMs,
+      source: meta.name,
+      dimensions: meta.dimensions,
       confidence_threshold: this.state.threshold,
       count: filtered.length,
       detections: filtered
@@ -532,7 +760,7 @@ class StudioApp {
     const jsonStr = JSON.stringify(payload, null, 2);
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(jsonStr).then(() => {
-        this.showToast('Demo detection JSON copied to clipboard');
+        this.showToast(`${meta.isDemo ? 'Demo' : 'Detection'} JSON copied to clipboard`);
       }).catch(() => {
         this.showToast('JSON preview prepared (clipboard unavailable)');
       });
@@ -836,12 +1064,16 @@ class StudioApp {
     const tags = item.objects
       .map((o) => `<span class="tag">${o.label}: ${o.count}</span>`)
       .join('');
+    const isReal = item.isDemo === false;
+    const modeBadge = isReal
+      ? '<span class="live-badge" style="margin-left: 6px;">YOLO26n</span>'
+      : '<span class="demo-badge" style="margin-left: 6px;">DEMO</span>';
     return `
       <tr>
         <td class="mono-cell">${item.id}</td>
         <td class="mono-cell">${item.timestamp}</td>
         <td>
-          <div style="color: var(--text-primary); font-weight: 500;">${item.source}</div>
+          <div style="color: var(--text-primary); font-weight: 500;">${item.source}${modeBadge}</div>
           <div style="font-size: 11px; color: var(--text-muted);">${item.sourceType}</div>
         </td>
         <td><div class="tag-list">${tags}</div></td>
@@ -869,6 +1101,11 @@ class StudioApp {
     const loadBtn = document.getElementById('modal-load-scene-btn');
     if (!modal || !body) return;
 
+    const isReal = record.isDemo === false;
+    const typeBadge = isReal
+      ? '<span class="live-badge">YOLO26n · CPU</span>'
+      : '<span class="demo-badge">DEMO DATA</span>';
+
     const tags = record.objects.map((o) => `<span class="tag tag--green">${o.label} ×${o.count}</span>`).join('');
     body.innerHTML = `
       <div class="meta-list">
@@ -879,7 +1116,7 @@ class StudioApp {
         <div class="meta-row"><span class="meta-key">Objects Detected</span><span class="meta-val">${record.totalCount}</span></div>
         <div class="meta-row"><span class="meta-key">Avg Confidence</span><span class="meta-val">${(record.avgConfidence * 100).toFixed(1)}%</span></div>
         <div class="meta-row"><span class="meta-key">Inference Latency</span><span class="meta-val">${record.latencyMs.toFixed(1)} ms</span></div>
-        <div class="meta-row"><span class="meta-key">Record Type</span><span class="meta-val"><span class="demo-badge">DEMO DATA</span></span></div>
+        <div class="meta-row"><span class="meta-key">Record Type</span><span class="meta-val">${typeBadge}</span></div>
       </div>
       <div>
         <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Class Summary</div>
@@ -888,6 +1125,7 @@ class StudioApp {
     `;
 
     if (loadBtn) {
+      loadBtn.style.display = record.sceneId ? 'inline-flex' : 'none';
       loadBtn.dataset.sceneId = record.sceneId || 'cam-01';
     }
     modal.classList.add('is-open');

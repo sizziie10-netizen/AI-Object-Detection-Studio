@@ -27,6 +27,41 @@ export class DetectionViewport {
     this.mode = 'scene'; // 'scene' | 'image' | 'webcam'
     this.currentScene = null;
     this.motionPhase = 0;
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', () => this.syncBboxLayerBounds());
+    }
+    if (this.imageEl) {
+      this.imageEl.addEventListener('load', () => this.syncBboxLayerBounds());
+    }
+  }
+
+  syncBboxLayerBounds() {
+    if (!this.bboxLayerEl || !this.frameEl) return;
+    if (this.mode !== 'image' || !this.imageEl || !this.imageEl.naturalWidth || !this.imageEl.naturalHeight) {
+      this.bboxLayerEl.style.left = '0px';
+      this.bboxLayerEl.style.top = '0px';
+      this.bboxLayerEl.style.width = '100%';
+      this.bboxLayerEl.style.height = '100%';
+      return;
+    }
+
+    const fw = this.frameEl.clientWidth;
+    const fh = this.frameEl.clientHeight;
+    const nw = this.imageEl.naturalWidth;
+    const nh = this.imageEl.naturalHeight;
+    if (!fw || !fh) return;
+
+    const scale = Math.min(fw / nw, fh / nh);
+    const rw = nw * scale;
+    const rh = nh * scale;
+    const ox = (fw - rw) / 2;
+    const oy = (fh - rh) / 2;
+
+    this.bboxLayerEl.style.left = `${ox}px`;
+    this.bboxLayerEl.style.top = `${oy}px`;
+    this.bboxLayerEl.style.width = `${rw}px`;
+    this.bboxLayerEl.style.height = `${rh}px`;
   }
 
   setThreshold(value) {
@@ -79,6 +114,7 @@ export class DetectionViewport {
     if (this.canvasEl) this.canvasEl.style.display = 'block';
     if (this.imageEl) this.imageEl.style.display = 'none';
     if (this.videoEl) this.videoEl.style.display = 'none';
+    this.syncBboxLayerBounds();
 
     this.drawSyntheticScene(scene, motionPhase);
 
@@ -109,6 +145,7 @@ export class DetectionViewport {
     if (this.imageEl) {
       this.imageEl.src = src;
       this.imageEl.style.display = 'block';
+      this.syncBboxLayerBounds();
     }
     this.setDetections(detections);
   }
@@ -121,6 +158,7 @@ export class DetectionViewport {
       this.videoEl.srcObject = stream;
       this.videoEl.style.display = 'block';
     }
+    this.syncBboxLayerBounds();
     this.setDetections(detections);
   }
 
