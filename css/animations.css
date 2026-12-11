@@ -1,0 +1,80 @@
+/* ==========================================================================
+   AI Object Detection Studio — Subtle Animations
+   Restrained motion suited for technical surveillance monitoring
+   ========================================================================== */
+
+@keyframes pulse-subtle {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+}
+
+@keyframes view-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes scan-sweep {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  15% {
+    opacity: 0.14;
+  }
+  85% {
+    opacity: 0.14;
+  }
+  100% {
+    transform: translateY(450%);
+    opacity: 0;
+  }
+}
+
+.pulse-dot {
+  animation: pulse-subtle 2.4s ease-in-out infinite;
+}
+
+.view-panel.is-active {
+  animation: view-enter 220ms var(--ease-out);
+}
+
+.viewport-scanline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 22%;
+  background: linear-gradient(
+    to bottom,
+    transparent,
+    rgba(46, 186, 110, 0.055),
+    transparent
+  );
+  pointer-events: none;
+  z-index: 2;
+  animation: scan-sweep 6.5s linear infinite;
+}
+
+.viewport-scanline.is-paused {
+  animation-play-state: paused;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot,
+  .view-panel.is-active,
+  .viewport-scanline {
+    animation: none !important;
+  }
+}

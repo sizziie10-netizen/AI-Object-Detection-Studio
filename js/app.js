@@ -1,0 +1,944 @@
+/**
+ * AI Object Detection Studio — Application State & Interactive Controllers
+ *
+ * Modular architecture: swap `DEMO_SCENES` / simulated inference handlers
+ * with Flask REST / WebSocket endpoints in Phase 2 without changing UI views.
+ */
+
+import {
+  DEMO_SCENES,
+  DEMO_UPLOAD_FALLBACK_DETECTIONS,
+  DEMO_FPS_SERIES,
+  DEMO_HISTORY_RECORDS
+} from './mockData.js';
+import { DetectionViewport } from './viewport.js';
+import { initNavigation } from './navigation.js';
+
+class StudioApp {
+  constructor() {
+    this.state = {
+      activeView: 'dashboard',
+      activeSceneId: 'cam-01',
+      liveSceneId: 'cam-01',
+      threshold: 0.50,
+      showBoxes: true,
+      showLabels: true,
+      showHudGrid: true,
+      isStreaming: true,
+      motionPhase: 0,
+      fpsSeries: [...DEMO_FPS_SERIES],
+      history: [...DEMO_HISTORY_RECORDS],
+      uploadedImage: {
+        name: 'Sample · Urban Crosswalk Frame',
+        sizeLabel: 'Demo Preset',
+        dimensions: '1600×900',
+        src: null,
+        detections: DEMO_SCENES['sample-crosswalk'].detections
+      },
+      webcamStream: null,
+      liveMode: 'simulated' // 'simulated' | 'webcam'
+    };
+
+    this.toastTimer = null;
+    this.streamTimer = null;
+  }
+
+  init() {
+    this.initViewports();
+    this.nav = initNavigation({
+      onViewChange: (viewId) => {
+        this.state.activeView = viewId;
+        this.syncCurrentView();
+      }
+    });
+
+    this.bindDashboardControls();
+    this.bindImageDetectionControls();
+    this.bindLiveCameraControls();
+    this.bindHistoryControls();
+    this.bindModalControls();
+
+    // Initial render across all views
+    this.renderDashboardScene();
+    this.renderImageSample('sample-crosswalk');
+    this.renderLiveScene();
+    this.renderRecentActivity();
+    this.renderHistoryTable();
+    this.startClockAndSimulation();
+  }
+
+  initViewports() {
+    this.dashboardViewport = new DetectionViewport({
+      frameEl: document.getElementById('dash-viewport-frame'),
+      canvasEl: document.getElementById('dash-canvas'),
+      imageEl: document.getElementById('dash-image'),
+      videoEl: document.getElementById('dash-video'),
+      bboxLayerEl: document.getElementById('dash-bbox-layer'),
+      hudGridEl: document.getElementById('dash-hud-grid'),
+      scanlineEl: document.getElementById('dash-scanline')
+    });
+
+    this.dashboardViewport.onHoverDetection = (detId) => {
+      this.highlightDetectionRow('dash-detection-list', detId);
+    };
+
+    this.imageViewport = new DetectionViewport({
+      frameEl: document.getElementById('img-viewport-frame'),
+      canvasEl: document.getElementById('img-canvas'),
+      imageEl: document.getElementById('img-preview'),
+      videoEl: null,
+      bboxLayerEl: document.getElementById('img-bbox-layer'),
+      hudGridEl: document.getElementById('img-hud-grid'),
+      scanlineEl: null
+    });
+
+    this.imageViewport.onHoverDetection = (detId) => {
+      this.highlightDetectionRow('img-detection-list', detId);
+    };
+
+    this.liveViewport = new DetectionViewport({
+      frameEl: document.getElementById('live-viewport-frame'),
+      canvasEl: document.getElementById('live-canvas'),
+      imageEl: null,
+      videoEl: document.getElementById('live-video'),
+      bboxLayerEl: document.getElementById('live-bbox-layer'),
+      hudGridEl: document.getElementById('live-hud-grid'),
+      scanlineEl: document.getElementById('live-scanline')
+    });
+
+    this.liveViewport.onHoverDetection = (detId) => {
+      this.highlightDetectionRow('live-detection-list', detId);
+    };
+  }
+
+  bindDashboardControls() {
+    const sceneSelect = document.getElementById('dash-scene-select');
+    const playBtn = document.getElementById('dash-play-btn');
+    const boxesBtn = document.getElementById('dash-boxes-btn');
+    const labelsBtn = document.getElementById('dash-labels-btn');
+    const gridBtn = document.getElementById('dash-grid-btn');
+    const thresholdInput = document.getElementById('dash-threshold');
+    const viewAllHistoryBtn = document.getElementById('dash-view-history-btn');
+
+    if (sceneSelect) {
+      sceneSelect.addEventListener('change', (e) => {
+        this.state.activeSceneId = e.target.value;
+        this.renderDashboardScene();
+      });
+    }
+
+    if (playBtn) {
+      playBtn.addEventListener('click', () => {
+        this.state.isStreaming = !this.state.isStreaming;
+        this.updateStreamButtons();
+      });
+    }
+
+    if (boxesBtn) {
+      boxesBtn.addEventListener('click', () => {
+        this.setShowBoxes(!this.state.showBoxes);
+      });
+    }
+
+    if (labelsBtn) {
+      labelsBtn.addEventListener('click', () => {
+        this.setShowLabels(!this.state.showLabels);
+      });
+    }
+
+    if (gridBtn) {
+      gridBtn.addEventListener('click', () => {
+        this.state.showHudGrid = !this.state.showHudGrid;
+        this.dashboardViewport.setShowHudGrid(this.state.showHudGrid);
+        gridBtn.classList.toggle('is-toggled', this.state.showHudGrid);
+      });
+    }
+
+    if (thresholdInput) {
+      thresholdInput.addEventListener('input', (e) => {
+        this.setThreshold(parseFloat(e.target.value));
+      });
+    }
+
+    if (viewAllHistoryBtn) {
+      viewAllHistoryBtn.addEventListener('click', () => {
+        this.nav.navigateTo('history');
+      });
+    }
+  }
+
+  bindImageDetectionControls() {
+    const dropzone = document.getElementById('upload-dropzone');
+    const fileInput = document.getElementById('image-file-input');
+    const browseBtn = document.getElementById('upload-browse-btn');
+    const loadCrosswalkBtn = document.getElementById('load-sample-crosswalk');
+    const loadPerimeterBtn = document.getElementById('load-sample-perimeter');
+    const clearBtn = document.getElementById('clear-upload-btn');
+    const boxesBtn = document.getElementById('img-boxes-btn');
+    const labelsBtn = document.getElementById('img-labels-btn');
+    const thresholdInput = document.getElementById('img-threshold');
+    const copyJsonBtn = document.getElementById('img-copy-json-btn');
+
+    const triggerPicker = () => {
+      if (fileInput) fileInput.click();
+    };
+
+    if (browseBtn) {
+      browseBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        triggerPicker();
+      });
+    }
+
+    if (dropzone) {
+      dropzone.addEventListener('click', triggerPicker);
+      dropzone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropzone.classList.add('is-dragover');
+      });
+      dropzone.addEventListener('dragleave', () => {
+        dropzone.classList.remove('is-dragover');
+      });
+      dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropzone.classList.remove('is-dragover');
+        const file = e.dataTransfer?.files?.[0];
+        if (file) this.handleImageFile(file);
+      });
+    }
+
+    if (fileInput) {
+      fileInput.addEventListener('change', (e) => {
+        const file = e.target.files?.[0];
+        if (file) this.handleImageFile(file);
+        fileInput.value = '';
+      });
+    }
+
+    if (loadCrosswalkBtn) {
+      loadCrosswalkBtn.addEventListener('click', () => this.renderImageSample('sample-crosswalk'));
+    }
+    if (loadPerimeterBtn) {
+      loadPerimeterBtn.addEventListener('click', () => this.renderImageSample('cam-01'));
+    }
+    if (clearBtn) {
+      clearBtn.addEventListener('click', () => this.renderImageSample('sample-crosswalk'));
+    }
+
+    if (boxesBtn) {
+      boxesBtn.addEventListener('click', () => this.setShowBoxes(!this.state.showBoxes));
+    }
+    if (labelsBtn) {
+      labelsBtn.addEventListener('click', () => this.setShowLabels(!this.state.showLabels));
+    }
+    if (thresholdInput) {
+      thresholdInput.addEventListener('input', (e) => this.setThreshold(parseFloat(e.target.value)));
+    }
+    if (copyJsonBtn) {
+      copyJsonBtn.addEventListener('click', () => this.copyDetectionJson());
+    }
+  }
+
+  bindLiveCameraControls() {
+    const simModeBtn = document.getElementById('live-mode-sim');
+    const webcamModeBtn = document.getElementById('live-mode-webcam');
+    const playBtn = document.getElementById('live-play-btn');
+    const snapshotBtn = document.getElementById('live-snapshot-btn');
+    const boxesBtn = document.getElementById('live-boxes-btn');
+    const thresholdInput = document.getElementById('live-threshold');
+    const liveSceneSelect = document.getElementById('live-scene-select');
+
+    if (simModeBtn) {
+      simModeBtn.addEventListener('click', () => this.switchLiveMode('simulated'));
+    }
+    if (webcamModeBtn) {
+      webcamModeBtn.addEventListener('click', () => this.switchLiveMode('webcam'));
+    }
+    if (playBtn) {
+      playBtn.addEventListener('click', () => {
+        this.state.isStreaming = !this.state.isStreaming;
+        this.updateStreamButtons();
+      });
+    }
+    if (snapshotBtn) {
+      snapshotBtn.addEventListener('click', () => this.captureLiveSnapshot());
+    }
+    if (boxesBtn) {
+      boxesBtn.addEventListener('click', () => this.setShowBoxes(!this.state.showBoxes));
+    }
+    if (thresholdInput) {
+      thresholdInput.addEventListener('input', (e) => this.setThreshold(parseFloat(e.target.value)));
+    }
+    if (liveSceneSelect) {
+      liveSceneSelect.addEventListener('change', (e) => {
+        this.state.liveSceneId = e.target.value;
+        this.renderLiveScene();
+      });
+    }
+  }
+
+  bindHistoryControls() {
+    const searchInput = document.getElementById('history-search');
+    const typeSelect = document.getElementById('history-type-filter');
+    const confSelect = document.getElementById('history-conf-filter');
+    const resetBtn = document.getElementById('history-reset-btn');
+
+    const rerender = () => this.renderHistoryTable();
+
+    if (searchInput) searchInput.addEventListener('input', rerender);
+    if (typeSelect) typeSelect.addEventListener('change', rerender);
+    if (confSelect) confSelect.addEventListener('change', rerender);
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => {
+        if (searchInput) searchInput.value = '';
+        if (typeSelect) typeSelect.value = 'all';
+        if (confSelect) confSelect.value = '0';
+        rerender();
+      });
+    }
+  }
+
+  bindModalControls() {
+    const modal = document.getElementById('event-modal');
+    const closeBtn = document.getElementById('modal-close-btn');
+    const loadSceneBtn = document.getElementById('modal-load-scene-btn');
+
+    const closeModal = () => {
+      if (modal) modal.classList.remove('is-open');
+    };
+
+    if (closeBtn) closeBtn.addEventListener('click', closeModal);
+    if (modal) {
+      modal.addEventListener('click', (e) => {
+        if (e.target === modal) closeModal();
+      });
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeModal();
+    });
+
+    if (loadSceneBtn) {
+      loadSceneBtn.addEventListener('click', () => {
+        const sceneId = loadSceneBtn.dataset.sceneId || 'cam-01';
+        this.state.activeSceneId = sceneId;
+        const dashSelect = document.getElementById('dash-scene-select');
+        if (dashSelect) dashSelect.value = sceneId;
+        closeModal();
+        this.nav.navigateTo('dashboard');
+        this.renderDashboardScene();
+        this.showToast(`Loaded ${DEMO_SCENES[sceneId]?.name || sceneId} into Dashboard`);
+      });
+    }
+  }
+
+  setThreshold(val) {
+    this.state.threshold = val;
+    const formatted = `${Math.round(val * 100)}%`;
+
+    ['dash-threshold', 'img-threshold', 'live-threshold'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.value = String(val);
+    });
+    ['dash-threshold-val', 'img-threshold-val', 'live-threshold-val'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = formatted;
+    });
+
+    this.dashboardViewport.setThreshold(val);
+    this.imageViewport.setThreshold(val);
+    this.liveViewport.setThreshold(val);
+
+    this.updateDashboardMetrics();
+    this.updateImageInspector();
+    this.updateLiveInspector();
+  }
+
+  setShowBoxes(visible) {
+    this.state.showBoxes = visible;
+    this.dashboardViewport.setShowBoxes(visible);
+    this.imageViewport.setShowBoxes(visible);
+    this.liveViewport.setShowBoxes(visible);
+
+    ['dash-boxes-btn', 'img-boxes-btn', 'live-boxes-btn'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.classList.toggle('is-toggled', visible);
+        btn.textContent = visible ? 'Boxes: On' : 'Boxes: Off';
+      }
+    });
+  }
+
+  setShowLabels(visible) {
+    this.state.showLabels = visible;
+    this.dashboardViewport.setShowLabels(visible);
+    this.imageViewport.setShowLabels(visible);
+    this.liveViewport.setShowLabels(visible);
+
+    ['dash-labels-btn', 'img-labels-btn'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) {
+        btn.classList.toggle('is-toggled', visible);
+        btn.textContent = visible ? 'Labels: On' : 'Labels: Off';
+      }
+    });
+  }
+
+  updateStreamButtons() {
+    const running = this.state.isStreaming;
+    ['dash-play-btn', 'live-play-btn'].forEach((id) => {
+      const btn = document.getElementById(id);
+      if (btn) btn.textContent = running ? 'Pause Stream' : 'Resume Stream';
+    });
+
+    const dashScan = document.getElementById('dash-scanline');
+    const liveScan = document.getElementById('live-scanline');
+    if (dashScan) dashScan.classList.toggle('is-paused', !running);
+    if (liveScan) liveScan.classList.toggle('is-paused', !running);
+
+    const statusText = document.getElementById('dash-pipeline-status');
+    if (statusText) {
+      statusText.textContent = running ? 'Streaming (Demo)' : 'Paused (Demo)';
+    }
+  }
+
+  syncCurrentView() {
+    if (this.state.activeView === 'dashboard') {
+      this.renderDashboardScene();
+    } else if (this.state.activeView === 'live-camera') {
+      this.renderLiveScene();
+    }
+  }
+
+  renderDashboardScene() {
+    const scene = DEMO_SCENES[this.state.activeSceneId] || DEMO_SCENES['cam-01'];
+    this.dashboardViewport.showScene(scene, this.state.motionPhase);
+
+    const hudSource = document.getElementById('dash-hud-source');
+    const hudRes = document.getElementById('dash-hud-res');
+    if (hudSource) hudSource.textContent = scene.name;
+    if (hudRes) hudRes.textContent = scene.resolution;
+
+    this.updateDashboardMetrics();
+  }
+
+  updateDashboardMetrics() {
+    const scene = DEMO_SCENES[this.state.activeSceneId] || DEMO_SCENES['cam-01'];
+    const filtered = this.dashboardViewport.getFilteredDetections();
+    const total = filtered.length;
+    const avgConf = total
+      ? (filtered.reduce((sum, d) => sum + d.confidence, 0) / total) * 100
+      : 0;
+
+    const kpiCount = document.getElementById('kpi-total-objects');
+    const kpiCountSub = document.getElementById('kpi-total-sub');
+    const kpiFps = document.getElementById('kpi-fps');
+    const kpiLatency = document.getElementById('kpi-latency');
+    const kpiConf = document.getElementById('kpi-avg-conf');
+    const kpiConfBar = document.getElementById('kpi-conf-bar');
+
+    const latestFps = this.state.fpsSeries[this.state.fpsSeries.length - 1] || scene.fpsBase;
+    const latency = (1000 / latestFps).toFixed(1);
+
+    if (kpiCount) kpiCount.textContent = String(total);
+    if (kpiCountSub) {
+      kpiCountSub.textContent = `${scene.detections.length - total} filtered below ${Math.round(this.state.threshold * 100)}%`;
+    }
+    if (kpiFps) kpiFps.innerHTML = `${latestFps.toFixed(1)}<span class="kpi-unit">FPS</span>`;
+    if (kpiLatency) kpiLatency.textContent = `${latency} ms / frame`;
+    if (kpiConf) kpiConf.innerHTML = `${avgConf.toFixed(1)}<span class="kpi-unit">%</span>`;
+    if (kpiConfBar) kpiConfBar.style.width = `${Math.min(100, avgConf)}%`;
+
+    this.renderDetectionList('dash-detection-list', filtered, this.dashboardViewport);
+    this.renderClassBreakdown('dash-class-bars', filtered);
+    this.renderSparkline('dash-fps-sparkline', this.state.fpsSeries);
+  }
+
+  renderImageSample(sceneId) {
+    const scene = DEMO_SCENES[sceneId] || DEMO_SCENES['sample-crosswalk'];
+    this.state.uploadedImage = {
+      name: scene.name,
+      sizeLabel: 'Demo Frame',
+      dimensions: scene.resolution,
+      src: null,
+      sceneId,
+      detections: scene.detections
+    };
+    this.imageViewport.showScene(scene, 0);
+    this.updateImageInspector();
+  }
+
+  handleImageFile(file) {
+    if (!file.type.startsWith('image/')) {
+      this.showToast('Please select a valid image file (PNG, JPG, WEBP).');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const dataUrl = e.target?.result;
+      if (!dataUrl) return;
+
+      const probe = new Image();
+      probe.onload = () => {
+        const sizeKb = (file.size / 1024).toFixed(1);
+        this.state.uploadedImage = {
+          name: file.name,
+          sizeLabel: `${sizeKb} KB`,
+          dimensions: `${probe.naturalWidth}×${probe.naturalHeight}`,
+          src: dataUrl,
+          sceneId: null,
+          detections: DEMO_UPLOAD_FALLBACK_DETECTIONS
+        };
+        this.imageViewport.showUploadedImage(dataUrl, DEMO_UPLOAD_FALLBACK_DETECTIONS);
+        this.updateImageInspector();
+        this.showToast(`Loaded "${file.name}" (${probe.naturalWidth}×${probe.naturalHeight}) with demo overlay`);
+      };
+      probe.src = dataUrl;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  updateImageInspector() {
+    const meta = this.state.uploadedImage;
+    const filtered = this.imageViewport.getFilteredDetections();
+
+    const elName = document.getElementById('img-meta-name');
+    const elDim = document.getElementById('img-meta-dim');
+    const elSize = document.getElementById('img-meta-size');
+    const elCount = document.getElementById('img-meta-count');
+    const hudSource = document.getElementById('img-hud-source');
+    const hudRes = document.getElementById('img-hud-res');
+
+    if (elName) elName.textContent = meta.name;
+    if (elDim) elDim.textContent = meta.dimensions;
+    if (elSize) elSize.textContent = meta.sizeLabel;
+    if (elCount) elCount.textContent = `${filtered.length} objects (Demo)`;
+    if (hudSource) hudSource.textContent = meta.name;
+    if (hudRes) hudRes.textContent = meta.dimensions;
+
+    this.renderDetectionList('img-detection-list', filtered, this.imageViewport);
+  }
+
+  copyDetectionJson() {
+    const filtered = this.imageViewport.getFilteredDetections();
+    const payload = {
+      model: 'yolo26n (demo-mode)',
+      source: this.state.uploadedImage.name,
+      dimensions: this.state.uploadedImage.dimensions,
+      confidence_threshold: this.state.threshold,
+      count: filtered.length,
+      detections: filtered
+    };
+    const jsonStr = JSON.stringify(payload, null, 2);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(jsonStr).then(() => {
+        this.showToast('Demo detection JSON copied to clipboard');
+      }).catch(() => {
+        this.showToast('JSON preview prepared (clipboard unavailable)');
+      });
+    } else {
+      this.showToast('Clipboard API unavailable in this browser context');
+    }
+  }
+
+  async switchLiveMode(mode) {
+    const simBtn = document.getElementById('live-mode-sim');
+    const camBtn = document.getElementById('live-mode-webcam');
+    const noticeEl = document.getElementById('live-webcam-notice');
+
+    if (mode === 'simulated') {
+      this.stopWebcamStream();
+      this.state.liveMode = 'simulated';
+      if (simBtn) simBtn.classList.add('is-toggled');
+      if (camBtn) camBtn.classList.remove('is-toggled');
+      if (noticeEl) noticeEl.style.display = 'none';
+      this.renderLiveScene();
+      return;
+    }
+
+    // Attempt real browser webcam preview
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      if (noticeEl) {
+        noticeEl.textContent = 'Browser webcam API unavailable here. Showing simulated CV feed (Demo Data).';
+        noticeEl.style.display = 'block';
+      }
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      this.state.webcamStream = stream;
+      this.state.liveMode = 'webcam';
+      if (simBtn) simBtn.classList.remove('is-toggled');
+      if (camBtn) camBtn.classList.add('is-toggled');
+      if (noticeEl) noticeEl.style.display = 'none';
+
+      this.liveViewport.showWebcamStream(stream, DEMO_UPLOAD_FALLBACK_DETECTIONS);
+      const hudSource = document.getElementById('live-hud-source');
+      if (hudSource) hudSource.textContent = 'LOCAL WEBCAM · PREVIEW (DEMO OVERLAY)';
+      this.updateLiveInspector();
+      this.showToast('Browser webcam preview started');
+    } catch {
+      if (noticeEl) {
+        noticeEl.textContent = 'Camera permission denied or no webcam detected. Continuing in Simulated Stream (Demo Data).';
+        noticeEl.style.display = 'block';
+      }
+      this.showToast('Webcam unavailable — staying on simulated stream');
+    }
+  }
+
+  stopWebcamStream() {
+    if (this.state.webcamStream) {
+      this.state.webcamStream.getTracks().forEach((t) => t.stop());
+      this.state.webcamStream = null;
+    }
+  }
+
+  renderLiveScene() {
+    if (this.state.liveMode === 'webcam' && this.state.webcamStream) {
+      this.updateLiveInspector();
+      return;
+    }
+    const scene = DEMO_SCENES[this.state.liveSceneId] || DEMO_SCENES['cam-01'];
+    this.liveViewport.showScene(scene, this.state.motionPhase);
+
+    const hudSource = document.getElementById('live-hud-source');
+    const hudRes = document.getElementById('live-hud-res');
+    if (hudSource) hudSource.textContent = scene.name;
+    if (hudRes) hudRes.textContent = scene.resolution;
+    this.updateLiveInspector();
+  }
+
+  updateLiveInspector() {
+    const filtered = this.liveViewport.getFilteredDetections();
+    const latestFps = this.state.fpsSeries[this.state.fpsSeries.length - 1] || 43.2;
+
+    const liveFpsEl = document.getElementById('live-hud-fps');
+    const liveFpsCard = document.getElementById('live-stat-fps');
+    const liveLatCard = document.getElementById('live-stat-latency');
+    const liveCountCard = document.getElementById('live-stat-count');
+
+    if (liveFpsEl) liveFpsEl.textContent = `${latestFps.toFixed(1)} FPS · DEMO DATA`;
+    if (liveFpsCard) liveFpsCard.textContent = `${latestFps.toFixed(1)} FPS`;
+    if (liveLatCard) liveLatCard.textContent = `${(1000 / latestFps).toFixed(1)} ms`;
+    if (liveCountCard) liveCountCard.textContent = String(filtered.length);
+
+    this.renderDetectionList('live-detection-list', filtered, this.liveViewport);
+    this.renderSparkline('live-fps-sparkline', this.state.fpsSeries);
+  }
+
+  captureLiveSnapshot() {
+    const filtered = this.liveViewport.getFilteredDetections();
+    const scene = DEMO_SCENES[this.state.liveSceneId] || DEMO_SCENES['cam-01'];
+    const now = new Date();
+    const ts = now.toISOString().replace('T', ' ').slice(0, 19);
+
+    const counts = {};
+    filtered.forEach((d) => {
+      counts[d.label] = (counts[d.label] || 0) + 1;
+    });
+    const objects = Object.entries(counts).map(([label, count]) => ({ label, count }));
+    const avgConfidence = filtered.length
+      ? filtered.reduce((s, d) => s + d.confidence, 0) / filtered.length
+      : 0;
+
+    const newRecord = {
+      id: `EVT-${Math.floor(9050 + Math.random() * 900)}`,
+      timestamp: ts,
+      source: this.state.liveMode === 'webcam' ? 'Local Webcam Preview' : scene.name,
+      sourceType: 'Live Stream',
+      sceneId: scene.id,
+      objects: objects.length ? objects : [{ label: 'none', count: 0 }],
+      totalCount: filtered.length,
+      avgConfidence,
+      latencyMs: Number((1000 / (this.state.fpsSeries.at(-1) || 43)).toFixed(1)),
+      status: 'Snapshot (Demo)'
+    };
+
+    this.state.history.unshift(newRecord);
+    this.renderRecentActivity();
+    this.renderHistoryTable();
+    this.showToast(`Captured demo snapshot ${newRecord.id} (${filtered.length} objects)`);
+  }
+
+  renderDetectionList(containerId, detections, viewportInstance) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+
+    if (!detections.length) {
+      container.innerHTML = '<div class="empty-state">No detections above current threshold.</div>';
+      return;
+    }
+
+    container.innerHTML = '';
+    detections.forEach((det) => {
+      const row = document.createElement('div');
+      row.className = 'detection-row';
+      row.dataset.detId = det.id;
+
+      const [x, y, w, h] = det.bbox.map((v) => Math.round(v));
+      row.innerHTML = `
+        <div class="detection-row-main">
+          <div class="detection-row-title">
+            <span class="class-dot"></span>
+            <span>${det.label}</span>
+            <span class="tag">${det.id}</span>
+          </div>
+          <div class="detection-coords">bbox [${x}%, ${y}%, ${w}%, ${h}%]</div>
+        </div>
+        <div class="detection-score">${(det.confidence * 100).toFixed(1)}%</div>
+      `;
+
+      row.addEventListener('mouseenter', () => {
+        viewportInstance.setHighlighted(det.id);
+        row.classList.add('is-highlighted');
+      });
+      row.addEventListener('mouseleave', () => {
+        viewportInstance.setHighlighted(null);
+        row.classList.remove('is-highlighted');
+      });
+
+      container.appendChild(row);
+    });
+  }
+
+  highlightDetectionRow(containerId, detId) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    container.querySelectorAll('.detection-row').forEach((row) => {
+      row.classList.toggle('is-highlighted', row.dataset.detId === detId);
+    });
+  }
+
+  renderClassBreakdown(containerId, detections) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+
+    if (!detections.length) {
+      container.innerHTML = '<div class="empty-state">No class distribution available.</div>';
+      return;
+    }
+
+    const counts = {};
+    detections.forEach((d) => {
+      counts[d.label] = (counts[d.label] || 0) + 1;
+    });
+
+    const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
+    const maxCount = sorted[0][1] || 1;
+
+    container.innerHTML = sorted
+      .map(([label, count]) => {
+        const pct = Math.round((count / maxCount) * 100);
+        return `
+          <div class="class-bar-item">
+            <div class="class-bar-meta">
+              <span class="class-bar-name">${label}</span>
+              <span class="class-bar-count">${count}</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" style="width: ${pct}%"></div>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  renderSparkline(svgId, series) {
+    const svg = document.getElementById(svgId);
+    if (!svg || !series.length) return;
+
+    const width = 320;
+    const height = 72;
+    const padY = 10;
+    const min = Math.min(...series) - 1.5;
+    const max = Math.max(...series) + 1.5;
+    const range = max - min || 1;
+
+    const pts = series.map((val, idx) => {
+      const x = (idx / (series.length - 1)) * width;
+      const y = height - padY - ((val - min) / range) * (height - padY * 2);
+      return [x, y];
+    });
+
+    const linePath = pts.map(([x, y], i) => `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+    const areaPath = `${linePath} L${width},${height} L0,${height} Z`;
+    const last = pts[pts.length - 1];
+
+    svg.innerHTML = `
+      <defs>
+        <linearGradient id="${svgId}-grad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#2eba6e" stop-opacity="0.25" />
+          <stop offset="100%" stop-color="#2eba6e" stop-opacity="0.0" />
+        </linearGradient>
+      </defs>
+      <path d="${areaPath}" fill="url(#${svgId}-grad)" />
+      <path d="${linePath}" fill="none" stroke="#2eba6e" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      <circle cx="${last[0].toFixed(1)}" cy="${last[1].toFixed(1)}" r="3.2" fill="#2eba6e" />
+    `;
+  }
+
+  renderRecentActivity() {
+    const tbody = document.getElementById('recent-activity-body');
+    if (!tbody) return;
+
+    const recent = this.state.history.slice(0, 4);
+    tbody.innerHTML = recent.map((item) => this.buildHistoryRowHtml(item)).join('');
+    this.attachInspectListeners(tbody);
+  }
+
+  renderHistoryTable() {
+    const tbody = document.getElementById('history-table-body');
+    if (!tbody) return;
+
+    const query = (document.getElementById('history-search')?.value || '').trim().toLowerCase();
+    const typeFilter = document.getElementById('history-type-filter')?.value || 'all';
+    const minConf = parseFloat(document.getElementById('history-conf-filter')?.value || '0');
+
+    const filtered = this.state.history.filter((rec) => {
+      if (typeFilter !== 'all' && rec.sourceType !== typeFilter) return false;
+      if (rec.avgConfidence < minConf) return false;
+      if (!query) return true;
+
+      const haystack = [
+        rec.id,
+        rec.source,
+        rec.sourceType,
+        rec.status,
+        ...rec.objects.map((o) => o.label)
+      ]
+        .join(' ')
+        .toLowerCase();
+
+      return haystack.includes(query);
+    });
+
+    const countBadge = document.getElementById('history-count-label');
+    if (countBadge) {
+      countBadge.textContent = `${filtered.length} of ${this.state.history.length} records`;
+    }
+
+    if (!filtered.length) {
+      tbody.innerHTML = `
+        <tr>
+          <td colspan="7" class="empty-state">No detection history records match your active filters.</td>
+        </tr>
+      `;
+      return;
+    }
+
+    tbody.innerHTML = filtered.map((item) => this.buildHistoryRowHtml(item)).join('');
+    this.attachInspectListeners(tbody);
+  }
+
+  buildHistoryRowHtml(item) {
+    const tags = item.objects
+      .map((o) => `<span class="tag">${o.label}: ${o.count}</span>`)
+      .join('');
+    return `
+      <tr>
+        <td class="mono-cell">${item.id}</td>
+        <td class="mono-cell">${item.timestamp}</td>
+        <td>
+          <div style="color: var(--text-primary); font-weight: 500;">${item.source}</div>
+          <div style="font-size: 11px; color: var(--text-muted);">${item.sourceType}</div>
+        </td>
+        <td><div class="tag-list">${tags}</div></td>
+        <td class="mono-cell">${(item.avgConfidence * 100).toFixed(1)}%</td>
+        <td class="mono-cell">${item.latencyMs.toFixed(1)} ms</td>
+        <td>
+          <button class="btn btn--sm" data-inspect-id="${item.id}">Inspect</button>
+        </td>
+      </tr>
+    `;
+  }
+
+  attachInspectListeners(rootEl) {
+    rootEl.querySelectorAll('[data-inspect-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const record = this.state.history.find((r) => r.id === btn.dataset.inspectId);
+        if (record) this.openEventModal(record);
+      });
+    });
+  }
+
+  openEventModal(record) {
+    const modal = document.getElementById('event-modal');
+    const body = document.getElementById('modal-event-details');
+    const loadBtn = document.getElementById('modal-load-scene-btn');
+    if (!modal || !body) return;
+
+    const tags = record.objects.map((o) => `<span class="tag tag--green">${o.label} ×${o.count}</span>`).join('');
+    body.innerHTML = `
+      <div class="meta-list">
+        <div class="meta-row"><span class="meta-key">Event ID</span><span class="meta-val">${record.id}</span></div>
+        <div class="meta-row"><span class="meta-key">Timestamp</span><span class="meta-val">${record.timestamp}</span></div>
+        <div class="meta-row"><span class="meta-key">Source</span><span class="meta-val">${record.source}</span></div>
+        <div class="meta-row"><span class="meta-key">Input Type</span><span class="meta-val">${record.sourceType}</span></div>
+        <div class="meta-row"><span class="meta-key">Objects Detected</span><span class="meta-val">${record.totalCount}</span></div>
+        <div class="meta-row"><span class="meta-key">Avg Confidence</span><span class="meta-val">${(record.avgConfidence * 100).toFixed(1)}%</span></div>
+        <div class="meta-row"><span class="meta-key">Inference Latency</span><span class="meta-val">${record.latencyMs.toFixed(1)} ms</span></div>
+        <div class="meta-row"><span class="meta-key">Record Type</span><span class="meta-val"><span class="demo-badge">DEMO DATA</span></span></div>
+      </div>
+      <div>
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Class Summary</div>
+        <div class="tag-list">${tags}</div>
+      </div>
+    `;
+
+    if (loadBtn) {
+      loadBtn.dataset.sceneId = record.sceneId || 'cam-01';
+    }
+    modal.classList.add('is-open');
+  }
+
+  startClockAndSimulation() {
+    const updateClock = () => {
+      const nowStr = new Date().toLocaleTimeString([], { hour12: false });
+      const dashClock = document.getElementById('dash-hud-clock');
+      const liveClock = document.getElementById('live-hud-clock');
+      if (dashClock) dashClock.textContent = nowStr;
+      if (liveClock) liveClock.textContent = nowStr;
+    };
+
+    updateClock();
+    setInterval(updateClock, 1000);
+
+    // Gentle simulated CV stream update (FPS jitter + subtle motion)
+    this.streamTimer = setInterval(() => {
+      if (!this.state.isStreaming) return;
+      this.state.motionPhase += 0.25;
+
+      const currentId = this.state.activeView === 'live-camera'
+        ? this.state.liveSceneId
+        : this.state.activeSceneId;
+      const scene = DEMO_SCENES[currentId] || DEMO_SCENES['cam-01'];
+      const nextFps = Number((scene.fpsBase + (Math.random() - 0.5) * 1.8).toFixed(1));
+      this.state.fpsSeries.push(nextFps);
+      if (this.state.fpsSeries.length > 14) this.state.fpsSeries.shift();
+
+      if (this.state.activeView === 'dashboard') {
+        this.renderDashboardScene();
+      } else if (this.state.activeView === 'live-camera') {
+        this.renderLiveScene();
+      }
+    }, 900);
+  }
+
+  showToast(message) {
+    const toast = document.getElementById('app-toast');
+    if (!toast) return;
+    toast.textContent = message;
+    toast.classList.add('is-visible');
+    clearTimeout(this.toastTimer);
+    this.toastTimer = setTimeout(() => {
+      toast.classList.remove('is-visible');
+    }, 2600);
+  }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const app = new StudioApp();
+  app.init();
+});
