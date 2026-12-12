@@ -18,6 +18,7 @@ from .config import (
     MAX_FRAME_MB,
     MAX_UPLOAD_BYTES,
     MAX_UPLOAD_MB,
+    MODEL_PATH,
     TRACKING_BASE_CONFIDENCE,
 )
 from .database import (
@@ -31,7 +32,7 @@ from .database import (
     save_session,
     utc_now_iso,
 )
-from .detector import InvalidImageError, detector
+from .detector import InvalidImageError, ModelLoadError, detector
 
 api_bp = Blueprint("api", __name__, url_prefix="/api")
 
@@ -67,6 +68,7 @@ def health_check():
             "model": "yolo26n",
             "device": INFERENCE_DEVICE,
             "model_loaded": detector.is_loaded,
+            "weights_cached": MODEL_PATH.exists(),
             "max_upload_mb": MAX_UPLOAD_MB,
         }
     )
@@ -148,6 +150,9 @@ def detect_image():
         payload = detector.detect_image(image_bytes=image_bytes, conf=conf)
     except InvalidImageError as exc:
         return jsonify({"status": "error", "error": str(exc)}), 400
+    except ModelLoadError as exc:
+        current_app.logger.exception("YOLO26n model loading failed")
+        return jsonify({"status": "error", "error": str(exc)}), 503
     except Exception:
         current_app.logger.exception("YOLO26n inference failed")
         return (
@@ -283,6 +288,9 @@ def detect_frame():
         )
     except InvalidImageError as exc:
         return jsonify({"status": "error", "error": str(exc)}), 400
+    except ModelLoadError as exc:
+        current_app.logger.exception("YOLO26n model loading failed")
+        return jsonify({"status": "error", "error": str(exc)}), 503
     except Exception:
         current_app.logger.exception("YOLO26n live frame inference failed")
         return (

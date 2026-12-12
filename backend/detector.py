@@ -14,16 +14,23 @@ from .config import (
     BASE_CONFIDENCE,
     FRAME_IMG_SIZE,
     FRAME_MAX_DIM,
+    IMAGE_MAX_DIM,
     INFERENCE_DEVICE,
     MODEL_PATH,
+    TORCH_NUM_THREADS,
     TRACKER_CONFIG,
     TRACKING_BASE_CONFIDENCE,
     WEIGHTS_DIR,
+    YOLO_CONFIG_DIR,
 )
 
 
 class InvalidImageError(ValueError):
     """Raised when uploaded bytes cannot be decoded into a valid image."""
+
+
+class ModelLoadError(RuntimeError):
+    """Raised when YOLO26n weights fail to download or load into memory."""
 
 
 class ObjectDetector:
@@ -53,10 +60,27 @@ class ObjectDetector:
 
         with self._model_lock:
             if self._model is None:
-                from ultralytics import YOLO
+                try:
+                    import torch
+                    import ultralytics.utils.torch_utils as ul_torch_utils
+                    from ultralytics import YOLO
 
-                WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
-                self._model = YOLO(str(self.model_path))
+                    self.model_path.parent.mkdir(parents=True, exist_ok=True)
+                    WEIGHTS_DIR.mkdir(parents=True, exist_ok=True)
+                    YOLO_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+
+                    ul_torch_utils.NUM_THREADS = TORCH_NUM_THREADS
+                    self._model = YOLO(str(self.model_path))
+
+                    try:
+                        torch.set_num_threads(TORCH_NUM_THREADS)
+                    except Exception:
+                        pass
+                except Exception as exc:
+                    raise ModelLoadError(
+                        "YOLO26n model weights could not be loaded on the server. "
+                        "Please verify weights/yolo26n.pt or retry shortly."
+                    ) from exc
         return self._model
 
     def reset_tracking(self) -> dict[str, Any]:
@@ -120,6 +144,14 @@ class ObjectDetector:
         model = self._get_model()
 
         with self._inference_lock:
+            try:
+                import torch
+
+                if torch.get_num_threads() != TORCH_NUM_THREADS:
+                    torch.set_num_threads(TORCH_NUM_THREADS)
+            except Exception:
+                pass
+
             start_time = time.perf_counter()
             if track:
                 results = model.track(
@@ -244,13 +276,33 @@ class ObjectDetector:
         self,
         image_bytes: bytes,
         conf: float = BASE_CONFIDENCE,
+        max_dim: int = IMAGE_MAX_DIM,
     ) -> dict[str, Any]:
-        """Decode uploaded image with OpenCV and run CPU YOLO26n detection."""
-        frame = self.decode_image(image_bytes)
-        output = self._run_inference(frame=frame, conf=conf, include_px=True, track=False)
-        width = output.pop("width")
-        height = output.pop("height")
-        output["image"] = {"width": width, "height": height}
+        """Decode image with OpenCV, safely cap resolution for RAM, and run CPU YOLO26n."""
+        raw_frame = self.decode_image(image_bytes)
+        orig_h, orig_w = raw_frame.shape[:2]
+        proc_frame = self._resize_if_needed(raw_frame, max_dim=max_dim)
+        proc_h, proc_w = proc_frame.shape[:2]
+
+        output = self._run_inference(frame=proc_frame, conf=conf, include_px=True, track=False)
+        output.pop("width", None)
+        output.pop("height", None)
+
+        if proc_w != orig_w or proc_h != orig_h:
+            scale_x = orig_w / float(proc_w)
+            scale_y = orig_h / float(proc_h)
+            for det in output.get("detections", []):
+                if "bbox_px" in det:
+                    x1, y1, x2, y2 = det["bbox_px"]
+                    det["bbox_px"] = [
+                        round(x1 * scale_x, 1),
+                        round(y1 * scale_y, 1),
+                        round(x2 * scale_x, 1),
+                        round(y2 * scale_y, 1),
+                    ]
+
+        output["image"] = {"width": int(orig_w), "height": int(orig_h)}
+        output["processed_size"] = {"width": int(proc_w), "height": int(proc_h)}
         output.pop("tracking", None)
         return output
 

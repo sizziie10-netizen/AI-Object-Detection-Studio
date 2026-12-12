@@ -1,0 +1,42 @@
+services:
+  - type: web
+    name: ai-object-detection-studio
+    runtime: python
+    plan: free
+    healthCheckPath: /api/health
+    buildCommand: >-
+      pip install --no-cache-dir -r requirements.txt &&
+      pip uninstall -y opencv-python &&
+      pip install --no-cache-dir --force-reinstall --no-deps opencv-python-headless==5.1.0.95 &&
+      mkdir -p instance weights/.ultralytics &&
+      YOLO_CONFIG_DIR=/opt/render/project/src/weights/.ultralytics
+      python -c "from ultralytics import YOLO; YOLO('weights/yolo26n.pt')"
+    startCommand: >-
+      gunicorn app:app
+      --bind 0.0.0.0:$PORT
+      --workers 1
+      --threads 2
+      --timeout 120
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.14
+      - key: FLASK_DEBUG
+        value: "0"
+      - key: HOST
+        value: 0.0.0.0
+      - key: TORCH_NUM_THREADS
+        value: "1"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: MKL_NUM_THREADS
+        value: "1"
+      - key: IMAGE_MAX_DIM
+        value: "1280"
+      - key: FRAME_MAX_DIM
+        value: "640"
+      - key: DB_PATH
+        value: /opt/render/project/src/instance/detection_studio.db
+      - key: WEIGHTS_DIR
+        value: /opt/render/project/src/weights
+      - key: YOLO_CONFIG_DIR
+        value: /opt/render/project/src/weights/.ultralytics

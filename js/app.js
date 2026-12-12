@@ -777,6 +777,8 @@ class StudioApp {
           };
           probe.src = dataUrl;
         } else {
+          this.state.uploadedImage.dimensions = 'Unavailable';
+          this.updateImageInspector();
           this.showImageError(err.message || 'Image detection failed.');
           this.showToast(err.message || 'Image detection failed.');
         }

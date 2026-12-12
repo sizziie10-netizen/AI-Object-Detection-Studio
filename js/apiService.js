@@ -5,7 +5,19 @@
  * backend while allowing graceful fallback to Phase 1 preview mode when offline.
  */
 
-const HEALTH_TIMEOUT_MS = 2500;
+const HEALTH_TIMEOUT_MS = 10000;
+const DETECT_TIMEOUT_MS = 60000;
+
+function mapApiErrorMessage(response, payload, fallbackPrefix) {
+  if (payload?.error) return payload.error;
+  if (response.status === 503) {
+    return 'YOLO26n model is unavailable or still loading on the server. Please retry shortly.';
+  }
+  if (response.status === 502 || response.status === 504) {
+    return 'Server timed out while waking up or running inference. Please retry.';
+  }
+  return `${fallbackPrefix} (HTTP ${response.status}).`;
+}
 
 export async function checkBackendHealth() {
   const controller = new AbortController();
@@ -37,16 +49,32 @@ export async function detectImageFile(file, baseConf = 0.25) {
   formData.append('image', file);
   formData.append('conf', String(baseConf));
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), DETECT_TIMEOUT_MS);
+
   let response;
   try {
     response = await fetch('/api/detect/image', {
       method: 'POST',
-      body: formData
+      body: formData,
+      signal: controller.signal
     });
-  } catch {
-    const err = new Error('Backend server is unreachable. Start Flask via python app.py.');
-    err.isNetworkError = true;
-    throw err;
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error(
+        'Image detection timed out while waiting for the server. On a cold cloud instance, please retry.'
+      );
+      timeoutErr.isApiError = true;
+      timeoutErr.status = 504;
+      throw timeoutErr;
+    }
+    const netErr = new Error(
+      'Detection backend is unreachable. If deployed on Render free tier, it may be waking up—please retry.'
+    );
+    netErr.isNetworkError = true;
+    throw netErr;
+  } finally {
+    clearTimeout(timer);
   }
 
   let payload = null;
@@ -57,7 +85,7 @@ export async function detectImageFile(file, baseConf = 0.25) {
   }
 
   if (!response.ok) {
-    const msg = payload?.error || `Detection request failed (HTTP ${response.status}).`;
+    const msg = mapApiErrorMessage(response, payload, 'Detection request failed');
     const err = new Error(msg);
     err.status = response.status;
     err.isApiError = true;
@@ -89,7 +117,9 @@ export async function detectWebcamFrame(
       abortErr.isAbort = true;
       throw abortErr;
     }
-    const netErr = new Error('Backend server is unreachable. Start Flask via python app.py.');
+    const netErr = new Error(
+      'Detection backend is unreachable. If the server is waking up, please retry.'
+    );
     netErr.isNetworkError = true;
     throw netErr;
   }
@@ -102,7 +132,7 @@ export async function detectWebcamFrame(
   }
 
   if (!response.ok) {
-    const msg = payload?.error || `Frame detection failed (HTTP ${response.status}).`;
+    const msg = mapApiErrorMessage(response, payload, 'Frame detection failed');
     const apiErr = new Error(msg);
     apiErr.status = response.status;
     apiErr.isApiError = true;
