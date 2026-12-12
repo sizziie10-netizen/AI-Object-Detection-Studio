@@ -13,6 +13,7 @@ export class DetectionViewport {
     this.imageEl = elements.imageEl;
     this.videoEl = elements.videoEl;
     this.bboxLayerEl = elements.bboxLayerEl;
+    this.trajectoryLayerEl = elements.trajectoryLayerEl || null;
     this.hudGridEl = elements.hudGridEl;
     this.scanlineEl = elements.scanlineEl;
 
@@ -27,6 +28,8 @@ export class DetectionViewport {
     this.mode = 'scene'; // 'scene' | 'image' | 'webcam'
     this.currentScene = null;
     this.motionPhase = 0;
+    this.trajectories = new Map();
+    this.trajectoryFrameSeq = 0;
 
     if (typeof window !== 'undefined') {
       window.addEventListener('resize', () => this.syncBboxLayerBounds());
@@ -53,11 +56,14 @@ export class DetectionViewport {
       nh = this.videoEl.videoHeight;
     }
 
+    const layers = [this.bboxLayerEl, this.trajectoryLayerEl].filter(Boolean);
     if (!nw || !nh) {
-      this.bboxLayerEl.style.left = '0px';
-      this.bboxLayerEl.style.top = '0px';
-      this.bboxLayerEl.style.width = '100%';
-      this.bboxLayerEl.style.height = '100%';
+      layers.forEach((layer) => {
+        layer.style.left = '0px';
+        layer.style.top = '0px';
+        layer.style.width = '100%';
+        layer.style.height = '100%';
+      });
       return;
     }
 
@@ -71,21 +77,27 @@ export class DetectionViewport {
     const ox = (fw - rw) / 2;
     const oy = (fh - rh) / 2;
 
-    this.bboxLayerEl.style.left = `${ox}px`;
-    this.bboxLayerEl.style.top = `${oy}px`;
-    this.bboxLayerEl.style.width = `${rw}px`;
-    this.bboxLayerEl.style.height = `${rh}px`;
+    layers.forEach((layer) => {
+      layer.style.left = `${ox}px`;
+      layer.style.top = `${oy}px`;
+      layer.style.width = `${rw}px`;
+      layer.style.height = `${rh}px`;
+    });
   }
 
   setThreshold(value) {
     this.threshold = value;
     this.renderDetections();
+    this.renderTrajectories();
   }
 
   setShowBoxes(visible) {
     this.showBoxes = visible;
     if (this.bboxLayerEl) {
       this.bboxLayerEl.classList.toggle('is-hidden', !visible);
+    }
+    if (this.trajectoryLayerEl) {
+      this.trajectoryLayerEl.classList.toggle('is-hidden', !visible);
     }
   }
 
@@ -182,7 +194,83 @@ export class DetectionViewport {
       this.videoEl.style.display = 'none';
     }
     this.setDetections([]);
+    this.clearTrajectories();
     this.syncBboxLayerBounds();
+  }
+
+  updateTrajectories(detections, maxPoints = 25) {
+    this.trajectoryFrameSeq += 1;
+    const activeIds = new Set();
+
+    (detections || []).forEach((det) => {
+      if (det.track_id === null || det.track_id === undefined) return;
+      const key = String(det.track_id);
+      activeIds.add(key);
+
+      const [x, y, w, h] = det.bbox;
+      const cx = Number((x + w / 2).toFixed(2));
+      const cy = Number((y + h / 2).toFixed(2));
+
+      let entry = this.trajectories.get(key);
+      if (!entry) {
+        entry = { points: [], lastSeenSeq: this.trajectoryFrameSeq };
+        this.trajectories.set(key, entry);
+      }
+      entry.points.push({ x: cx, y: cy });
+      if (entry.points.length > maxPoints) {
+        entry.points.splice(0, entry.points.length - maxPoints);
+      }
+      entry.lastSeenSeq = this.trajectoryFrameSeq;
+    });
+
+    // Prune stale tracks not seen in the last 10 processed frames
+    for (const [key, entry] of this.trajectories.entries()) {
+      if (!activeIds.has(key) && this.trajectoryFrameSeq - entry.lastSeenSeq > 10) {
+        this.trajectories.delete(key);
+      }
+    }
+
+    this.renderTrajectories();
+  }
+
+  clearTrajectories() {
+    this.trajectories.clear();
+    this.trajectoryFrameSeq = 0;
+    if (this.trajectoryLayerEl) {
+      this.trajectoryLayerEl.innerHTML = '';
+    }
+  }
+
+  renderTrajectories() {
+    if (!this.trajectoryLayerEl) return;
+    if (this.trajectories.size === 0) {
+      this.trajectoryLayerEl.innerHTML = '';
+      return;
+    }
+
+    const visibleIds = new Set(
+      this.getFilteredDetections()
+        .filter((d) => d.track_id !== null && d.track_id !== undefined)
+        .map((d) => String(d.track_id))
+    );
+
+    const svgParts = [];
+    for (const [trackKey, entry] of this.trajectories.entries()) {
+      if (!visibleIds.has(trackKey) || entry.points.length === 0) continue;
+
+      const last = entry.points[entry.points.length - 1];
+      if (entry.points.length >= 2) {
+        const ptsAttr = entry.points.map((p) => `${p.x},${p.y}`).join(' ');
+        svgParts.push(
+          `<polyline points="${ptsAttr}" fill="none" stroke="rgba(46, 186, 110, 0.72)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />`
+        );
+      }
+      svgParts.push(
+        `<line x1="${last.x}" y1="${last.y}" x2="${last.x}" y2="${last.y}" stroke="#5ee39a" stroke-width="6" stroke-linecap="round" vector-effect="non-scaling-stroke" />`
+      );
+    }
+
+    this.trajectoryLayerEl.innerHTML = svgParts.join('');
   }
 
   renderDetections() {
@@ -207,7 +295,11 @@ export class DetectionViewport {
       const label = document.createElement('div');
       label.className = `bbox-label${this.showLabels ? '' : ' is-hidden'}`;
       const pct = (det.confidence * 100).toFixed(1);
-      label.innerHTML = `<span>${det.label}</span><span class="bbox-conf">${pct}%</span>`;
+      const trackBadge =
+        det.track_id !== null && det.track_id !== undefined
+          ? `<span class="bbox-track-id">#${det.track_id}</span>`
+          : '';
+      label.innerHTML = `${trackBadge}<span>${det.label}</span><span class="bbox-conf">${pct}%</span>`;
 
       box.appendChild(label);
 

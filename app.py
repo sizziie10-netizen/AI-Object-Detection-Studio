@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from flask import Flask, jsonify, request, send_from_directory
 
-from backend.config import BASE_DIR, HOST, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, PORT
+from backend.config import BASE_DIR, DB_PATH, HOST, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, PORT
+from backend.database import init_db
 from backend.routes import api_bp
 
 
-def create_app() -> Flask:
+def create_app(db_path: str | Path | None = None) -> Flask:
     """Create and configure the Flask application with strict static serving."""
     # Disable Flask's default static folder so backend/, weights/, .env, and .git/ are never exposed.
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+    resolved_db_path = Path(db_path) if db_path is not None else DB_PATH
+    app.config["DB_PATH"] = resolved_db_path
+    init_db(resolved_db_path)
 
     app.register_blueprint(api_bp)
 

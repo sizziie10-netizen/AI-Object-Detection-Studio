@@ -13,7 +13,18 @@ import {
 } from './mockData.js';
 import { DetectionViewport } from './viewport.js';
 import { initNavigation } from './navigation.js';
-import { checkBackendHealth, detectImageFile, detectWebcamFrame } from './apiService.js';
+import {
+  checkBackendHealth,
+  createSession,
+  deleteSessionById,
+  detectImageFile,
+  detectWebcamFrame,
+  fetchAnalytics,
+  fetchSessionDetail,
+  fetchSessions,
+  getSessionExportUrl,
+  resetTrackingSession
+} from './apiService.js';
 
 class StudioApp {
   constructor() {
@@ -48,13 +59,15 @@ class StudioApp {
       webcamStream: null,
       liveMode: 'simulated', // 'simulated' | 'webcam'
       webcamState: 'stopped', // 'stopped' | 'starting' | 'running' | 'paused'
+      trackingEnabled: false,
       webcamIntervalMs: 500,
       webcamMetrics: {
         cameraFps: 0,
         processingFps: 0,
         inferenceMs: null,
         frameRes: '--',
-        fpsSeries: []
+        fpsSeries: [],
+        totalUniqueTracks: 0
       }
     };
 
@@ -68,6 +81,10 @@ class StudioApp {
     this.camFrameCallbackId = null;
     this.camLastVideoTime = -1;
     this.consecutiveWebcamErrors = 0;
+    this.activeWebcamSession = null;
+    this.storedSessions = [];
+    this.analyticsData = null;
+    this.selectedModalSessionUid = null;
     this.captureCanvas = document.createElement('canvas');
     this.captureCtx = this.captureCanvas.getContext('2d');
   }
@@ -86,7 +103,12 @@ class StudioApp {
     });
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('beforeunload', () => this.stopWebcamSession({ quiet: true }));
+      const handleUnload = () => {
+        this.finalizeWebcamSession({ keepalive: true, refresh: false });
+        this.stopWebcamSession({ quiet: true });
+      };
+      window.addEventListener('pagehide', handleUnload);
+      window.addEventListener('beforeunload', handleUnload);
     }
 
     this.bindDashboardControls();
@@ -100,9 +122,13 @@ class StudioApp {
     this.renderImageSample('sample-crosswalk');
     this.renderLiveScene();
     this.renderRecentActivity();
-    this.renderHistoryTable();
     this.startClockAndSimulation();
-    this.refreshBackendStatus();
+    this.initBackendAndHistory();
+  }
+
+  async initBackendAndHistory() {
+    await this.refreshBackendStatus();
+    await this.refreshStoredHistoryAndAnalytics();
   }
 
   async refreshBackendStatus() {
@@ -179,6 +205,7 @@ class StudioApp {
       imageEl: null,
       videoEl: document.getElementById('live-video'),
       bboxLayerEl: document.getElementById('live-bbox-layer'),
+      trajectoryLayerEl: document.getElementById('live-trajectory-layer'),
       hudGridEl: document.getElementById('live-hud-grid'),
       scanlineEl: document.getElementById('live-scanline')
     });
@@ -331,9 +358,18 @@ class StudioApp {
     const snapshotBtn = document.getElementById('live-snapshot-btn');
     const boxesBtn = document.getElementById('live-boxes-btn');
     const labelsBtn = document.getElementById('live-labels-btn');
+    const trackingBtn = document.getElementById('live-tracking-btn');
+    const trackingResetBtn = document.getElementById('live-tracking-reset-btn');
     const thresholdInput = document.getElementById('live-threshold');
     const liveSceneSelect = document.getElementById('live-scene-select');
     const errCloseBtn = document.getElementById('live-error-close');
+
+    if (trackingBtn) {
+      trackingBtn.addEventListener('click', () => this.toggleWebcamTracking());
+    }
+    if (trackingResetBtn) {
+      trackingResetBtn.addEventListener('click', () => this.resetWebcamTracking());
+    }
 
     if (simModeBtn) {
       simModeBtn.addEventListener('click', () => this.switchLiveMode('simulated'));
@@ -394,17 +430,23 @@ class StudioApp {
     const confSelect = document.getElementById('history-conf-filter');
     const resetBtn = document.getElementById('history-reset-btn');
 
-    const rerender = () => this.renderHistoryTable();
+    let searchTimer = null;
+    const triggerRefresh = () => this.refreshStoredHistoryAndAnalytics();
 
-    if (searchInput) searchInput.addEventListener('input', rerender);
-    if (typeSelect) typeSelect.addEventListener('change', rerender);
-    if (confSelect) confSelect.addEventListener('change', rerender);
+    if (searchInput) {
+      searchInput.addEventListener('input', () => {
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(triggerRefresh, 180);
+      });
+    }
+    if (typeSelect) typeSelect.addEventListener('change', triggerRefresh);
+    if (confSelect) confSelect.addEventListener('change', triggerRefresh);
     if (resetBtn) {
       resetBtn.addEventListener('click', () => {
         if (searchInput) searchInput.value = '';
         if (typeSelect) typeSelect.value = 'all';
         if (confSelect) confSelect.value = '0';
-        rerender();
+        triggerRefresh();
       });
     }
   }
@@ -413,9 +455,13 @@ class StudioApp {
     const modal = document.getElementById('event-modal');
     const closeBtn = document.getElementById('modal-close-btn');
     const loadSceneBtn = document.getElementById('modal-load-scene-btn');
+    const exportCsvBtn = document.getElementById('modal-export-csv-btn');
+    const exportJsonBtn = document.getElementById('modal-export-json-btn');
+    const deleteBtn = document.getElementById('modal-delete-session-btn');
 
     const closeModal = () => {
       if (modal) modal.classList.remove('is-open');
+      this.selectedModalSessionUid = null;
     };
 
     if (closeBtn) closeBtn.addEventListener('click', closeModal);
@@ -427,6 +473,29 @@ class StudioApp {
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closeModal();
     });
+
+    if (exportCsvBtn) {
+      exportCsvBtn.addEventListener('click', () => {
+        if (this.selectedModalSessionUid) {
+          this.triggerSessionExport(this.selectedModalSessionUid, 'csv');
+        }
+      });
+    }
+    if (exportJsonBtn) {
+      exportJsonBtn.addEventListener('click', () => {
+        if (this.selectedModalSessionUid) {
+          this.triggerSessionExport(this.selectedModalSessionUid, 'json');
+        }
+      });
+    }
+    if (deleteBtn) {
+      deleteBtn.addEventListener('click', async () => {
+        if (!this.selectedModalSessionUid) return;
+        const uid = this.selectedModalSessionUid;
+        closeModal();
+        await this.handleDeleteSession(uid);
+      });
+    }
 
     if (loadSceneBtn) {
       loadSceneBtn.addEventListener('click', () => {
@@ -519,6 +588,8 @@ class StudioApp {
       this.renderDashboardScene();
     } else if (this.state.activeView === 'live-camera') {
       this.renderLiveScene();
+    } else if (this.state.activeView === 'history') {
+      this.refreshStoredHistoryAndAnalytics();
     }
   }
 
@@ -676,7 +747,7 @@ class StudioApp {
 
         this.imageViewport.showUploadedImage(dataUrl, result.detections || []);
         this.updateImageInspector();
-        this.recordRealImageDetection(file.name, result);
+        this.refreshStoredHistoryAndAnalytics();
         this.showToast(
           `YOLO26n detected ${result.count} object${result.count === 1 ? '' : 's'} in ${result.inference_ms} ms`
         );
@@ -716,29 +787,90 @@ class StudioApp {
     reader.readAsDataURL(file);
   }
 
-  recordRealImageDetection(filename, result) {
+  generateClientSessionUid() {
     const now = new Date();
-    const ts = now.toISOString().replace('T', ' ').slice(0, 19);
-    const counts = result.class_counts || {};
-    const objects = Object.entries(counts).map(([label, count]) => ({ label, count }));
+    const pad = (n) => String(n).padStart(2, '0');
+    const datePart = `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}`;
+    const timePart = `${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+    const rand = Math.random().toString(16).slice(2, 6).toUpperCase();
+    return `SES-${datePart}-${timePart}-${rand}`;
+  }
 
-    const record = {
-      id: `EVT-${Math.floor(9100 + Math.random() * 899)}`,
-      timestamp: ts,
-      source: filename,
-      sourceType: 'Image Upload',
-      sceneId: null,
-      isDemo: false,
-      objects: objects.length ? objects : [{ label: 'none', count: 0 }],
-      totalCount: result.count || 0,
-      avgConfidence: result.avg_confidence || 0,
-      latencyMs: result.inference_ms || 0,
-      status: 'YOLO26n (CPU)'
+  initActiveWebcamSession() {
+    this.activeWebcamSession = {
+      sessionUid: this.generateClientSessionUid(),
+      startedAtIso: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      startedPerfMs: performance.now(),
+      framesProcessed: 0,
+      totalDetections: 0,
+      confidenceSum: 0,
+      inferenceMsSum: 0,
+      trackingUsed: Boolean(this.state.trackingEnabled),
+      trackEpoch: 0,
+      uniqueTrackIds: new Set(),
+      classStats: {},
+      saved: false
+    };
+  }
+
+  async finalizeWebcamSession({ keepalive = false, refresh = true } = {}) {
+    const session = this.activeWebcamSession;
+    if (!session || session.saved || session.framesProcessed === 0) {
+      return null;
+    }
+    session.saved = true;
+
+    const endedAtIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const durationSec = Number(
+      Math.max(0, (performance.now() - session.startedPerfMs) / 1000).toFixed(2)
+    );
+    const avgConfidence =
+      session.totalDetections > 0
+        ? Number((session.confidenceSum / session.totalDetections).toFixed(4))
+        : 0;
+    const avgInferenceMs =
+      session.framesProcessed > 0
+        ? Number((session.inferenceMsSum / session.framesProcessed).toFixed(2))
+        : 0;
+
+    const classCounts = Object.entries(session.classStats).map(([className, stats]) => ({
+      class_name: className,
+      detection_count: stats.count,
+      avg_confidence: stats.count > 0 ? Number((stats.confSum / stats.count).toFixed(4)) : 0
+    }));
+
+    const payload = {
+      session_uid: session.sessionUid,
+      session_type: 'webcam',
+      source_name: session.trackingUsed
+        ? 'Live Webcam (YOLO26n · ByteTrack)'
+        : 'Live Webcam (YOLO26n)',
+      model_name: 'yolo26n',
+      device: this.state.backend.device || 'cpu',
+      tracking_enabled: session.trackingUsed,
+      started_at: session.startedAtIso,
+      ended_at: endedAtIso,
+      duration_sec: durationSec,
+      frames_processed: session.framesProcessed,
+      total_detections: session.totalDetections,
+      avg_confidence: avgConfidence,
+      avg_inference_ms: avgInferenceMs,
+      unique_tracked_objects: session.trackingUsed ? session.uniqueTrackIds.size : 0,
+      class_counts: classCounts
     };
 
-    this.state.history.unshift(record);
-    this.renderRecentActivity();
-    this.renderHistoryTable();
+    try {
+      const savedRes = await createSession(payload, { keepalive });
+      if (refresh) {
+        await this.refreshStoredHistoryAndAnalytics();
+        this.showToast(
+          `Saved webcam session ${session.sessionUid} (${session.totalDetections} detections)`
+        );
+      }
+      return savedRes;
+    } catch {
+      return null;
+    }
   }
 
   updateImageInspector() {
@@ -879,6 +1011,8 @@ class StudioApp {
     const camPauseBtn = document.getElementById('live-cam-pause-btn');
     const camStopBtn = document.getElementById('live-cam-stop-btn');
     const intervalWrap = document.getElementById('live-interval-wrap');
+    const trackingBtn = document.getElementById('live-tracking-btn');
+    const trackingResetBtn = document.getElementById('live-tracking-reset-btn');
     const idleOverlay = document.getElementById('live-idle-overlay');
     const snapshotBtn = document.getElementById('live-snapshot-btn');
     const liveScan = document.getElementById('live-scanline');
@@ -899,6 +1033,15 @@ class StudioApp {
       camStopBtn.style.display = isWebcam ? 'inline-flex' : 'none';
       camStopBtn.disabled = !active && !starting;
     }
+    if (trackingBtn) {
+      trackingBtn.style.display = isWebcam ? 'inline-flex' : 'none';
+      trackingBtn.classList.toggle('is-toggled', this.state.trackingEnabled);
+      trackingBtn.textContent = this.state.trackingEnabled ? 'Tracking: On' : 'Tracking: Off';
+    }
+    if (trackingResetBtn) {
+      trackingResetBtn.style.display = isWebcam ? 'inline-flex' : 'none';
+      trackingResetBtn.disabled = !this.state.trackingEnabled;
+    }
     if (intervalWrap) intervalWrap.style.display = isWebcam ? 'flex' : 'none';
     if (idleOverlay) idleOverlay.classList.toggle('is-active', isWebcam && !active && !starting);
     if (snapshotBtn) snapshotBtn.disabled = isWebcam && !active;
@@ -906,6 +1049,11 @@ class StudioApp {
       const scanActive = isWebcam ? running : this.state.isStreaming;
       liveScan.classList.toggle('is-paused', !scanActive);
     }
+
+    const rowVisibleTracks = document.getElementById('live-row-visible-tracks');
+    const rowUniqueTracks = document.getElementById('live-row-unique-tracks');
+    if (rowVisibleTracks) rowVisibleTracks.style.display = isWebcam ? 'flex' : 'none';
+    if (rowUniqueTracks) rowUniqueTracks.style.display = isWebcam ? 'flex' : 'none';
 
     const badgeText = isWebcam ? 'LIVE INFERENCE' : 'DEMO DATA';
     const badgeClass = isWebcam ? 'live-badge' : 'demo-badge';
@@ -952,13 +1100,19 @@ class StudioApp {
       this.consecutiveWebcamErrors = 0;
       this.webcamCompletedTimes = [];
       this.camFrameTimes = [];
+      this.initActiveWebcamSession();
       this.state.webcamMetrics = {
         cameraFps: 0,
         processingFps: 0,
         inferenceMs: null,
         frameRes: 'Starting...',
-        fpsSeries: []
+        fpsSeries: [],
+        totalUniqueTracks: 0
       };
+      this.liveViewport.clearTrajectories();
+      if (this.state.trackingEnabled) {
+        await resetTrackingSession();
+      }
 
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
@@ -1041,6 +1195,72 @@ class StudioApp {
     }
   }
 
+  async toggleWebcamTracking() {
+    this.state.trackingEnabled = !this.state.trackingEnabled;
+    clearTimeout(this.webcamLoopTimer);
+    this.webcamLoopTimer = null;
+
+    if (this.webcamAbortController) {
+      this.webcamAbortController.abort();
+      this.webcamAbortController = null;
+    }
+
+    this.liveViewport.clearTrajectories();
+    this.state.webcamMetrics.totalUniqueTracks = 0;
+
+    // Strip stale track IDs from currently displayed detections when disabling tracking
+    if (!this.state.trackingEnabled && this.liveViewport.detections.length > 0) {
+      this.liveViewport.setDetections(
+        this.liveViewport.detections.map((d, idx) => ({
+          ...d,
+          id: `det-${idx + 1}`,
+          track_id: null
+        }))
+      );
+    }
+
+    this.syncLiveModeUI();
+    this.updateLiveInspector();
+
+    await resetTrackingSession();
+
+    if (this.state.webcamState === 'running' && this.state.liveMode === 'webcam') {
+      this.scheduleNextWebcamFrame(50);
+    }
+
+    this.showToast(
+      this.state.trackingEnabled
+        ? 'ByteTrack object tracking enabled (fresh session)'
+        : 'Object tracking disabled'
+    );
+  }
+
+  async resetWebcamTracking() {
+    clearTimeout(this.webcamLoopTimer);
+    this.webcamLoopTimer = null;
+
+    if (this.webcamAbortController) {
+      this.webcamAbortController.abort();
+      this.webcamAbortController = null;
+    }
+
+    this.liveViewport.clearTrajectories();
+    this.state.webcamMetrics.totalUniqueTracks = 0;
+    if (this.activeWebcamSession && !this.activeWebcamSession.saved) {
+      this.activeWebcamSession.trackEpoch += 1;
+    }
+    this.liveViewport.setDetections([]);
+    this.updateLiveInspector();
+
+    await resetTrackingSession();
+
+    if (this.state.webcamState === 'running' && this.state.liveMode === 'webcam') {
+      this.scheduleNextWebcamFrame(50);
+    }
+
+    this.showToast('Tracking state and statistics reset');
+  }
+
   stopWebcamSession({ quiet = false } = {}) {
     clearTimeout(this.webcamLoopTimer);
     this.webcamLoopTimer = null;
@@ -1061,8 +1281,14 @@ class StudioApp {
       processingFps: 0,
       inferenceMs: null,
       frameRes: '--',
-      fpsSeries: []
+      fpsSeries: [],
+      totalUniqueTracks: 0
     };
+
+    if (this.activeWebcamSession && !this.activeWebcamSession.saved) {
+      this.finalizeWebcamSession({ keepalive: false, refresh: true });
+    }
+    this.activeWebcamSession = null;
 
     if (this.state.liveMode === 'webcam') {
       this.liveViewport.clearWebcamStream();
@@ -1070,6 +1296,10 @@ class StudioApp {
       this.updateLiveInspector();
     } else {
       this.syncLiveModeUI();
+    }
+
+    if (wasActive || this.state.trackingEnabled) {
+      resetTrackingSession();
     }
 
     if (wasActive && !quiet) {
@@ -1199,13 +1429,18 @@ class StudioApp {
     this.webcamAbortController = new AbortController();
 
     try {
-      const result = await detectWebcamFrame(
-        frameBlob,
-        0.25,
-        this.webcamAbortController.signal
-      );
+      const trackingAtDispatch = this.state.trackingEnabled;
+      const result = await detectWebcamFrame(frameBlob, {
+        baseConf: 0.25,
+        track: trackingAtDispatch,
+        signal: this.webcamAbortController.signal
+      });
 
-      if (this.state.webcamState !== 'running' || this.state.liveMode !== 'webcam') {
+      if (
+        this.state.webcamState !== 'running' ||
+        this.state.liveMode !== 'webcam' ||
+        this.state.trackingEnabled !== trackingAtDispatch
+      ) {
         return;
       }
 
@@ -1242,6 +1477,39 @@ class StudioApp {
       }
 
       this.liveViewport.setDetections(result.detections || []);
+
+      // Update active webcam session accumulator
+      const session = this.activeWebcamSession;
+      if (session && !session.saved) {
+        session.framesProcessed += 1;
+        session.inferenceMsSum += Number(result.inference_ms || 0);
+        if (trackingAtDispatch) {
+          session.trackingUsed = true;
+        }
+        (result.detections || []).forEach((det) => {
+          session.totalDetections += 1;
+          const conf = Number(det.confidence || 0);
+          session.confidenceSum += conf;
+          const clsStat = session.classStats[det.label] || { count: 0, confSum: 0 };
+          clsStat.count += 1;
+          clsStat.confSum += conf;
+          session.classStats[det.label] = clsStat;
+
+          if (trackingAtDispatch && det.track_id !== null && det.track_id !== undefined) {
+            session.uniqueTrackIds.add(`${session.trackEpoch}:${det.track_id}`);
+          }
+        });
+      }
+
+      if (trackingAtDispatch && result.tracking?.enabled) {
+        this.state.webcamMetrics.totalUniqueTracks = session
+          ? session.uniqueTrackIds.size
+          : (result.tracking.total_unique_tracks ?? 0);
+        this.liveViewport.updateTrajectories(result.detections || [], 25);
+      } else {
+        this.state.webcamMetrics.totalUniqueTracks = 0;
+        this.liveViewport.clearTrajectories();
+      }
       this.updateLiveInspector();
     } catch (err) {
       if (err?.isAbort) return;
@@ -1302,12 +1570,15 @@ class StudioApp {
     const liveFpsCard = document.getElementById('live-stat-fps');
     const liveLatCard = document.getElementById('live-stat-latency');
     const liveCountCard = document.getElementById('live-stat-count');
+    const liveVisibleTracksCard = document.getElementById('live-stat-visible-tracks');
+    const liveUniqueTracksCard = document.getElementById('live-stat-unique-tracks');
     const liveAvgConfCard = document.getElementById('live-stat-avg-conf');
 
     if (this.state.liveMode === 'webcam') {
       const m = this.state.webcamMetrics;
       const stateLabel = this.state.webcamState.toUpperCase();
-      if (hudSource) hudSource.textContent = `WEBCAM · YOLO26n CPU (${stateLabel})`;
+      const trackSuffix = this.state.trackingEnabled ? ' · BYTETRACK' : '';
+      if (hudSource) hudSource.textContent = `WEBCAM · YOLO26n CPU (${stateLabel}${trackSuffix})`;
       if (hudRes) hudRes.textContent = m.frameRes || '--';
       if (liveFpsEl) {
         const procTxt = m.processingFps ? `${m.processingFps.toFixed(1)} proc FPS` : stateLabel;
@@ -1323,6 +1594,21 @@ class StudioApp {
         liveLatCard.textContent = m.inferenceMs !== null ? `${m.inferenceMs.toFixed(1)} ms` : '--';
       }
       if (liveCountCard) liveCountCard.textContent = String(filteredCount);
+      if (liveVisibleTracksCard) {
+        if (this.state.trackingEnabled) {
+          const visibleTracks = filtered.filter(
+            (d) => d.track_id !== null && d.track_id !== undefined
+          ).length;
+          liveVisibleTracksCard.textContent = String(visibleTracks);
+        } else {
+          liveVisibleTracksCard.textContent = 'Off';
+        }
+      }
+      if (liveUniqueTracksCard) {
+        liveUniqueTracksCard.textContent = this.state.trackingEnabled
+          ? String(m.totalUniqueTracks ?? 0)
+          : 'Off';
+      }
       if (liveAvgConfCard) {
         liveAvgConfCard.textContent = filteredCount ? `${avgConf.toFixed(1)}%` : '0.0%';
       }
@@ -1383,7 +1669,9 @@ class StudioApp {
 
     this.state.history.unshift(newRecord);
     this.renderRecentActivity();
-    this.renderHistoryTable();
+    if (!this.state.backend.online) {
+      this.renderOfflineHistoryFallback();
+    }
     this.showToast(
       `Captured ${isWebcam ? 'live' : 'demo'} snapshot ${newRecord.id} (${filtered.length} objects)`
     );
@@ -1405,12 +1693,16 @@ class StudioApp {
       row.dataset.detId = det.id;
 
       const [x, y, w, h] = det.bbox.map((v) => Math.round(v));
+      const tagText =
+        det.track_id !== null && det.track_id !== undefined ? `#${det.track_id}` : det.id;
+      const tagClass =
+        det.track_id !== null && det.track_id !== undefined ? 'tag tag--green' : 'tag';
       row.innerHTML = `
         <div class="detection-row-main">
           <div class="detection-row-title">
             <span class="class-dot"></span>
             <span>${det.label}</span>
-            <span class="tag">${det.id}</span>
+            <span class="${tagClass}">${tagText}</span>
           </div>
           <div class="detection-coords">bbox [${x}%, ${y}%, ${w}%, ${h}%]</div>
         </div>
@@ -1507,105 +1799,378 @@ class StudioApp {
     `;
   }
 
+  escapeHtml(str) {
+    return String(str ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  formatTimestamp(isoStr) {
+    if (!isoStr) return '--';
+    return String(isoStr).replace('T', ' ').replace('Z', '');
+  }
+
   renderRecentActivity() {
     const tbody = document.getElementById('recent-activity-body');
     if (!tbody) return;
 
     const recent = this.state.history.slice(0, 4);
-    tbody.innerHTML = recent.map((item) => this.buildHistoryRowHtml(item)).join('');
-    this.attachInspectListeners(tbody);
-  }
-
-  renderHistoryTable() {
-    const tbody = document.getElementById('history-table-body');
-    if (!tbody) return;
-
-    const query = (document.getElementById('history-search')?.value || '').trim().toLowerCase();
-    const typeFilter = document.getElementById('history-type-filter')?.value || 'all';
-    const minConf = parseFloat(document.getElementById('history-conf-filter')?.value || '0');
-
-    const filtered = this.state.history.filter((rec) => {
-      if (typeFilter !== 'all' && rec.sourceType !== typeFilter) return false;
-      if (rec.avgConfidence < minConf) return false;
-      if (!query) return true;
-
-      const haystack = [
-        rec.id,
-        rec.source,
-        rec.sourceType,
-        rec.status,
-        ...rec.objects.map((o) => o.label)
-      ]
-        .join(' ')
-        .toLowerCase();
-
-      return haystack.includes(query);
+    tbody.innerHTML = recent.map((item) => this.buildDemoRowHtml(item)).join('');
+    tbody.querySelectorAll('[data-inspect-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const record = this.state.history.find((r) => r.id === btn.dataset.inspectId);
+        if (record) this.openDemoEventModal(record);
+      });
     });
-
-    const countBadge = document.getElementById('history-count-label');
-    if (countBadge) {
-      countBadge.textContent = `${filtered.length} of ${this.state.history.length} records`;
-    }
-
-    if (!filtered.length) {
-      tbody.innerHTML = `
-        <tr>
-          <td colspan="7" class="empty-state">No detection history records match your active filters.</td>
-        </tr>
-      `;
-      return;
-    }
-
-    tbody.innerHTML = filtered.map((item) => this.buildHistoryRowHtml(item)).join('');
-    this.attachInspectListeners(tbody);
   }
 
-  buildHistoryRowHtml(item) {
+  buildDemoRowHtml(item) {
     const tags = item.objects
-      .map((o) => `<span class="tag">${o.label}: ${o.count}</span>`)
+      .map((o) => `<span class="tag">${this.escapeHtml(o.label)}: ${o.count}</span>`)
       .join('');
-    const isReal = item.isDemo === false;
-    const modeBadge = isReal
-      ? '<span class="live-badge" style="margin-left: 6px;">YOLO26n</span>'
-      : '<span class="demo-badge" style="margin-left: 6px;">DEMO</span>';
     return `
       <tr>
-        <td class="mono-cell">${item.id}</td>
-        <td class="mono-cell">${item.timestamp}</td>
+        <td class="mono-cell">${this.escapeHtml(item.id)}</td>
+        <td class="mono-cell">${this.escapeHtml(item.timestamp)}</td>
         <td>
-          <div style="color: var(--text-primary); font-weight: 500;">${item.source}${modeBadge}</div>
-          <div style="font-size: 11px; color: var(--text-muted);">${item.sourceType}</div>
+          <div style="color: var(--text-primary); font-weight: 500;">${this.escapeHtml(item.source)}<span class="demo-badge" style="margin-left: 6px;">DEMO</span></div>
+          <div style="font-size: 11px; color: var(--text-muted);">${this.escapeHtml(item.sourceType)}</div>
         </td>
         <td><div class="tag-list">${tags}</div></td>
         <td class="mono-cell">${(item.avgConfidence * 100).toFixed(1)}%</td>
         <td class="mono-cell">${item.latencyMs.toFixed(1)} ms</td>
         <td>
-          <button class="btn btn--sm" data-inspect-id="${item.id}">Inspect</button>
+          <button class="btn btn--sm" data-inspect-id="${this.escapeHtml(item.id)}">Inspect</button>
         </td>
       </tr>
     `;
   }
 
-  attachInspectListeners(rootEl) {
-    rootEl.querySelectorAll('[data-inspect-id]').forEach((btn) => {
+  async refreshStoredHistoryAndAnalytics() {
+    const search = (document.getElementById('history-search')?.value || '').trim();
+    const type = document.getElementById('history-type-filter')?.value || 'all';
+    const minConf = parseFloat(document.getElementById('history-conf-filter')?.value || '0');
+
+    try {
+      const [sessionsRes, analyticsRes] = await Promise.all([
+        fetchSessions({ search, type, minConf }),
+        fetchAnalytics()
+      ]);
+
+      this.state.backend.online = true;
+      this.storedSessions = sessionsRes.sessions || [];
+      this.analyticsData = analyticsRes;
+
+      this.setHistoryModeUI(true);
+      this.renderAnalyticsDashboard(analyticsRes);
+      this.renderHistoryTable(sessionsRes.total_stored ?? this.storedSessions.length);
+    } catch {
+      this.setHistoryModeUI(false);
+      this.renderOfflineHistoryFallback();
+    }
+  }
+
+  setHistoryModeUI(isSqliteOnline) {
+    const modeBadge = document.getElementById('history-mode-badge');
+    const badgeIds = ['analytics-badge-1', 'analytics-badge-2', 'analytics-badge-3', 'analytics-badge-4'];
+    if (isSqliteOnline) {
+      if (modeBadge) {
+        modeBadge.textContent = 'SQLITE · LIVE';
+        modeBadge.className = 'live-badge';
+      }
+      badgeIds.forEach((id, idx) => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.textContent = idx === 3 ? 'BYTETRACK' : 'SQLITE';
+          el.className = 'live-badge';
+        }
+      });
+    } else {
+      if (modeBadge) {
+        modeBadge.textContent = 'DEMO DATA';
+        modeBadge.className = 'demo-badge';
+      }
+      badgeIds.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.textContent = 'DEMO DATA';
+          el.className = 'demo-badge';
+        }
+      });
+    }
+  }
+
+  renderAnalyticsDashboard(analytics) {
+    const summary = analytics?.summary || {};
+    const topClasses = analytics?.top_classes || [];
+    const activity = analytics?.activity_over_time || [];
+
+    const elSessions = document.getElementById('hist-kpi-sessions');
+    const elSessionsSub = document.getElementById('hist-kpi-sessions-sub');
+    const elDetections = document.getElementById('hist-kpi-detections');
+    const elAvgConf = document.getElementById('hist-kpi-avg-conf');
+    const elConfBar = document.getElementById('hist-kpi-conf-bar');
+    const elUnique = document.getElementById('hist-kpi-unique-tracks');
+
+    if (elSessions) elSessions.textContent = String(summary.total_sessions ?? 0);
+    if (elSessionsSub) {
+      elSessionsSub.textContent = `${summary.image_sessions ?? 0} image · ${summary.webcam_sessions ?? 0} webcam`;
+    }
+    if (elDetections) elDetections.textContent = String(summary.total_detections ?? 0);
+
+    const avgPct = Number(((summary.avg_confidence ?? 0) * 100).toFixed(1));
+    if (elAvgConf) elAvgConf.innerHTML = `${avgPct.toFixed(1)}<span class="kpi-unit">%</span>`;
+    if (elConfBar) elConfBar.style.width = `${Math.min(100, avgPct)}%`;
+    if (elUnique) elUnique.textContent = String(summary.unique_tracked_ids ?? 0);
+
+    // Most Frequent Classes Distribution
+    const classBarsEl = document.getElementById('analytics-class-bars');
+    const classesTotalEl = document.getElementById('analytics-classes-total');
+    if (classesTotalEl) {
+      classesTotalEl.textContent = `${topClasses.length} class${topClasses.length === 1 ? '' : 'es'}`;
+    }
+    if (classBarsEl) {
+      if (!topClasses.length) {
+        classBarsEl.innerHTML = '<div class="empty-state">No detection sessions recorded yet.</div>';
+      } else {
+        const maxCount = topClasses[0].total_count || 1;
+        classBarsEl.innerHTML = topClasses
+          .map((cls) => {
+            const widthPct = Math.round((cls.total_count / maxCount) * 100);
+            return `
+              <div class="class-bar-item">
+                <div class="class-bar-meta">
+                  <span class="class-bar-name">${this.escapeHtml(cls.class_name)}</span>
+                  <span class="class-bar-count">${cls.total_count} (${cls.share_pct}%)</span>
+                </div>
+                <div class="progress-track">
+                  <div class="progress-fill" style="width: ${widthPct}%"></div>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+      }
+    }
+
+    // Detection Activity Over Time SVG Chart
+    const svg = document.getElementById('analytics-activity-chart');
+    const emptyEl = document.getElementById('analytics-activity-empty');
+    if (svg && emptyEl) {
+      if (!activity.length) {
+        svg.style.display = 'none';
+        emptyEl.style.display = 'block';
+      } else {
+        svg.style.display = 'block';
+        emptyEl.style.display = 'none';
+        this.renderActivityChart(svg, activity);
+      }
+    }
+  }
+
+  renderActivityChart(svg, activity) {
+    const width = 420;
+    const height = 150;
+    const padX = 16;
+    const padTop = 16;
+    const padBottom = 26;
+    const chartH = height - padTop - padBottom;
+    const maxVal = Math.max(...activity.map((a) => a.detection_count), 1);
+
+    const slotW = (width - padX * 2) / activity.length;
+    const barW = Math.min(28, Math.max(8, slotW * 0.56));
+
+    const gridLines = [0.25, 0.5, 0.75, 1]
+      .map((ratio) => {
+        const y = padTop + chartH * (1 - ratio);
+        return `<line x1="${padX}" y1="${y.toFixed(1)}" x2="${width - padX}" y2="${y.toFixed(1)}" stroke="rgba(255,255,255,0.06)" stroke-width="1" />`;
+      })
+      .join('');
+
+    const bars = activity
+      .map((item, idx) => {
+        const xCenter = padX + slotW * idx + slotW / 2;
+        const barH = Math.max(3, (item.detection_count / maxVal) * chartH);
+        const y = padTop + chartH - barH;
+        const label = item.bucket.slice(11, 16); // HH:00
+        return `
+          <g>
+            <rect x="${(xCenter - barW / 2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${barH.toFixed(1)}" rx="2" fill="rgba(46, 186, 110, 0.55)" stroke="#2eba6e" stroke-width="1" />
+            <text x="${xCenter.toFixed(1)}" y="${(y - 4).toFixed(1)}" text-anchor="middle" fill="#98a2b3" font-size="9.5" font-family="monospace">${item.detection_count}</text>
+            <text x="${xCenter.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#667085" font-size="9" font-family="monospace">${this.escapeHtml(label)}</text>
+          </g>
+        `;
+      })
+      .join('');
+
+    svg.innerHTML = `${gridLines}${bars}`;
+  }
+
+  renderHistoryTable(totalStored = this.storedSessions.length) {
+    const tbody = document.getElementById('history-table-body');
+    if (!tbody) return;
+
+    const countBadge = document.getElementById('history-count-label');
+    if (countBadge) {
+      countBadge.textContent = `${this.storedSessions.length} of ${totalStored} sessions`;
+    }
+
+    if (!this.storedSessions.length) {
+      tbody.innerHTML = `
+        <tr>
+          <td colspan="9" class="empty-state">No saved detection sessions yet. Upload an image or run a live webcam session to record results in SQLite.</td>
+        </tr>
+      `;
+      return;
+    }
+
+    tbody.innerHTML = this.storedSessions.map((sess) => this.buildStoredSessionRowHtml(sess)).join('');
+
+    tbody.querySelectorAll('[data-session-inspect]').forEach((btn) => {
+      btn.addEventListener('click', () => this.openSessionModal(btn.dataset.sessionInspect));
+    });
+    tbody.querySelectorAll('[data-session-delete]').forEach((btn) => {
+      btn.addEventListener('click', () => this.handleDeleteSession(btn.dataset.sessionDelete));
+    });
+  }
+
+  buildStoredSessionRowHtml(sess) {
+    const classes = sess.classes || [];
+    const tags = classes.length
+      ? classes
+          .slice(0, 4)
+          .map((c) => `<span class="tag">${this.escapeHtml(c.class_name)}: ${c.detection_count}</span>`)
+          .join('')
+      : '<span class="tag">none</span>';
+
+    const typeLabel = sess.session_type === 'webcam' ? 'Live Webcam' : 'Image Detection';
+    const trackBadge = sess.tracking_enabled
+      ? '<span class="live-badge" style="margin-left: 6px;">BYTETRACK</span>'
+      : '';
+    const uniqueText = sess.tracking_enabled ? String(sess.unique_tracked_objects) : '—';
+
+    return `
+      <tr>
+        <td class="mono-cell">${this.escapeHtml(sess.session_uid)}</td>
+        <td class="mono-cell">${this.escapeHtml(this.formatTimestamp(sess.started_at))}</td>
+        <td>
+          <div style="color: var(--text-primary); font-weight: 500;">${this.escapeHtml(sess.source_name)}${trackBadge}</div>
+          <div style="font-size: 11px; color: var(--text-muted);">${typeLabel} · ${sess.frames_processed} frame${sess.frames_processed === 1 ? '' : 's'}</div>
+        </td>
+        <td class="mono-cell">${Number(sess.duration_sec).toFixed(2)}s</td>
+        <td><div class="tag-list">${tags}</div></td>
+        <td class="mono-cell">${sess.total_detections}</td>
+        <td class="mono-cell">${uniqueText}</td>
+        <td class="mono-cell">${(sess.avg_confidence * 100).toFixed(1)}%</td>
+        <td>
+          <div style="display: flex; gap: 6px;">
+            <button type="button" class="btn btn--sm" data-session-inspect="${this.escapeHtml(sess.session_uid)}">Inspect</button>
+            <button type="button" class="btn btn--danger btn--sm" data-session-delete="${this.escapeHtml(sess.session_uid)}">Delete</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }
+
+  renderOfflineHistoryFallback() {
+    const tbody = document.getElementById('history-table-body');
+    const countBadge = document.getElementById('history-count-label');
+    if (countBadge) countBadge.textContent = `${this.state.history.length} demo records`;
+    if (!tbody) return;
+    tbody.innerHTML = this.state.history
+      .map((item) => {
+        const tags = item.objects.map((o) => `<span class="tag">${o.label}: ${o.count}</span>`).join('');
+        return `
+          <tr>
+            <td class="mono-cell">${item.id}</td>
+            <td class="mono-cell">${item.timestamp}</td>
+            <td>${item.source} <span class="demo-badge">DEMO</span></td>
+            <td class="mono-cell">--</td>
+            <td><div class="tag-list">${tags}</div></td>
+            <td class="mono-cell">${item.totalCount}</td>
+            <td class="mono-cell">—</td>
+            <td class="mono-cell">${(item.avgConfidence * 100).toFixed(1)}%</td>
+            <td><button type="button" class="btn btn--sm" data-inspect-id="${item.id}">Inspect</button></td>
+          </tr>
+        `;
+      })
+      .join('');
+    tbody.querySelectorAll('[data-inspect-id]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const record = this.state.history.find((r) => r.id === btn.dataset.inspectId);
-        if (record) this.openEventModal(record);
+        if (record) this.openDemoEventModal(record);
       });
     });
   }
 
-  openEventModal(record) {
+  async openSessionModal(sessionUid) {
     const modal = document.getElementById('event-modal');
     const body = document.getElementById('modal-event-details');
     const loadBtn = document.getElementById('modal-load-scene-btn');
+    const csvBtn = document.getElementById('modal-export-csv-btn');
+    const jsonBtn = document.getElementById('modal-export-json-btn');
+    const delBtn = document.getElementById('modal-delete-session-btn');
     if (!modal || !body) return;
 
-    const isReal = record.isDemo === false;
-    const typeBadge = isReal
-      ? '<span class="live-badge">YOLO26n · CPU</span>'
-      : '<span class="demo-badge">DEMO DATA</span>';
+    let session = this.storedSessions.find((s) => s.session_uid === sessionUid);
+    try {
+      const detailRes = await fetchSessionDetail(sessionUid);
+      if (detailRes?.session) session = detailRes.session;
+    } catch {
+      // Fallback to cached row if detail call fails
+    }
+    if (!session) return;
 
+    this.selectedModalSessionUid = session.session_uid;
+    const classes = session.classes || [];
+    const tags = classes.length
+      ? classes
+          .map(
+            (c) =>
+              `<span class="tag tag--green">${this.escapeHtml(c.class_name)} ×${c.detection_count} (${(c.avg_confidence * 100).toFixed(1)}%)</span>`
+          )
+          .join('')
+      : '<span class="tag">No objects detected</span>';
+
+    body.innerHTML = `
+      <div class="meta-list">
+        <div class="meta-row"><span class="meta-key">Session ID</span><span class="meta-val">${this.escapeHtml(session.session_uid)}</span></div>
+        <div class="meta-row"><span class="meta-key">Session Type</span><span class="meta-val">${session.session_type === 'webcam' ? 'Live Webcam' : 'Image Detection'}</span></div>
+        <div class="meta-row"><span class="meta-key">Source</span><span class="meta-val">${this.escapeHtml(session.source_name)}</span></div>
+        <div class="meta-row"><span class="meta-key">Started / Ended (UTC)</span><span class="meta-val">${this.escapeHtml(this.formatTimestamp(session.started_at))} → ${this.escapeHtml(this.formatTimestamp(session.ended_at))}</span></div>
+        <div class="meta-row"><span class="meta-key">Duration</span><span class="meta-val">${Number(session.duration_sec).toFixed(2)} sec</span></div>
+        <div class="meta-row"><span class="meta-key">Frames Processed</span><span class="meta-val">${session.frames_processed}</span></div>
+        <div class="meta-row"><span class="meta-key">Total Detections</span><span class="meta-val">${session.total_detections}</span></div>
+        <div class="meta-row"><span class="meta-key">Average Confidence</span><span class="meta-val">${(session.avg_confidence * 100).toFixed(1)}%</span></div>
+        <div class="meta-row"><span class="meta-key">Avg Inference Latency</span><span class="meta-val">${Number(session.avg_inference_ms).toFixed(1)} ms (${this.escapeHtml(session.device.toUpperCase())})</span></div>
+        <div class="meta-row"><span class="meta-key">ByteTrack Tracking</span><span class="meta-val">${session.tracking_enabled ? `Enabled · ${session.unique_tracked_objects} unique IDs` : 'Disabled'}</span></div>
+      </div>
+      <div>
+        <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Object-Wise Breakdown</div>
+        <div class="tag-list">${tags}</div>
+      </div>
+    `;
+
+    if (csvBtn) csvBtn.style.display = 'inline-flex';
+    if (jsonBtn) jsonBtn.style.display = 'inline-flex';
+    if (delBtn) delBtn.style.display = 'inline-flex';
+    if (loadBtn) loadBtn.style.display = 'none';
+    modal.classList.add('is-open');
+  }
+
+  openDemoEventModal(record) {
+    const modal = document.getElementById('event-modal');
+    const body = document.getElementById('modal-event-details');
+    const loadBtn = document.getElementById('modal-load-scene-btn');
+    const csvBtn = document.getElementById('modal-export-csv-btn');
+    const jsonBtn = document.getElementById('modal-export-json-btn');
+    const delBtn = document.getElementById('modal-delete-session-btn');
+    if (!modal || !body) return;
+
+    this.selectedModalSessionUid = null;
     const tags = record.objects.map((o) => `<span class="tag tag--green">${o.label} ×${o.count}</span>`).join('');
     body.innerHTML = `
       <div class="meta-list">
@@ -1616,7 +2181,7 @@ class StudioApp {
         <div class="meta-row"><span class="meta-key">Objects Detected</span><span class="meta-val">${record.totalCount}</span></div>
         <div class="meta-row"><span class="meta-key">Avg Confidence</span><span class="meta-val">${(record.avgConfidence * 100).toFixed(1)}%</span></div>
         <div class="meta-row"><span class="meta-key">Inference Latency</span><span class="meta-val">${record.latencyMs.toFixed(1)} ms</span></div>
-        <div class="meta-row"><span class="meta-key">Record Type</span><span class="meta-val">${typeBadge}</span></div>
+        <div class="meta-row"><span class="meta-key">Record Type</span><span class="meta-val"><span class="demo-badge">DEMO DATA</span></span></div>
       </div>
       <div>
         <div style="font-size: 12px; color: var(--text-muted); margin-bottom: 8px;">Class Summary</div>
@@ -1624,11 +2189,35 @@ class StudioApp {
       </div>
     `;
 
+    if (csvBtn) csvBtn.style.display = 'none';
+    if (jsonBtn) jsonBtn.style.display = 'none';
+    if (delBtn) delBtn.style.display = 'none';
     if (loadBtn) {
       loadBtn.style.display = record.sceneId ? 'inline-flex' : 'none';
       loadBtn.dataset.sceneId = record.sceneId || 'cam-01';
     }
     modal.classList.add('is-open');
+  }
+
+  async handleDeleteSession(sessionUid) {
+    try {
+      await deleteSessionById(sessionUid);
+      await this.refreshStoredHistoryAndAnalytics();
+      this.showToast(`Deleted session ${sessionUid}`);
+    } catch (err) {
+      this.showToast(err.message || 'Failed to delete session');
+    }
+  }
+
+  triggerSessionExport(sessionUid, format) {
+    const url = getSessionExportUrl(sessionUid, format);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${sessionUid}.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    this.showToast(`Exporting ${sessionUid} as ${format.toUpperCase()}`);
   }
 
   startClockAndSimulation() {

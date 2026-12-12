@@ -67,10 +67,14 @@ export async function detectImageFile(file, baseConf = 0.25) {
   return payload;
 }
 
-export async function detectWebcamFrame(frameBlob, baseConf = 0.25, signal = null) {
+export async function detectWebcamFrame(
+  frameBlob,
+  { baseConf = 0.25, track = false, signal = null } = {}
+) {
   const formData = new FormData();
   formData.append('frame', frameBlob, 'frame.jpg');
-  formData.append('conf', String(baseConf));
+  formData.append('conf', String(track ? 0.1 : baseConf));
+  formData.append('track', track ? 'true' : 'false');
 
   let response;
   try {
@@ -106,4 +110,89 @@ export async function detectWebcamFrame(frameBlob, baseConf = 0.25, signal = nul
   }
 
   return payload;
+}
+
+export async function resetTrackingSession() {
+  try {
+    const response = await fetch('/api/tracking/reset', {
+      method: 'POST',
+      headers: { Accept: 'application/json' }
+    });
+    if (!response.ok) {
+      return { status: 'error' };
+    }
+    return await response.json();
+  } catch {
+    return { status: 'error' };
+  }
+}
+
+export async function fetchSessions({ search = '', type = 'all', minConf = 0 } = {}) {
+  const params = new URLSearchParams();
+  if (search) params.set('search', search);
+  if (type && type !== 'all') params.set('type', type);
+  if (minConf > 0) params.set('min_conf', String(minConf));
+
+  const response = await fetch(`/api/sessions?${params.toString()}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' }
+  });
+  if (!response.ok) {
+    throw new Error(`Failed to fetch detection sessions (HTTP ${response.status}).`);
+  }
+  return await response.json();
+}
+
+export async function createSession(sessionPayload, { keepalive = false } = {}) {
+  const response = await fetch('/api/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(sessionPayload),
+    keepalive
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(payload?.error || `Failed to save session (HTTP ${response.status}).`);
+  }
+  return payload;
+}
+
+export async function fetchSessionDetail(sessionUid) {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionUid)}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' }
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(payload?.error || `Failed to load session details (HTTP ${response.status}).`);
+  }
+  return payload;
+}
+
+export async function deleteSessionById(sessionUid) {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(sessionUid)}`, {
+    method: 'DELETE',
+    headers: { Accept: 'application/json' }
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(payload?.error || `Failed to delete session (HTTP ${response.status}).`);
+  }
+  return payload;
+}
+
+export async function fetchAnalytics() {
+  const response = await fetch('/api/analytics', {
+    method: 'GET',
+    headers: { Accept: 'application/json' }
+  });
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new Error(payload?.error || `Failed to load analytics (HTTP ${response.status}).`);
+  }
+  return payload;
+}
+
+export function getSessionExportUrl(sessionUid, format = 'json') {
+  return `/api/sessions/${encodeURIComponent(sessionUid)}/export?format=${encodeURIComponent(format)}`;
 }
